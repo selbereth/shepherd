@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shepherd privacy policy</title>
+<link rel="icon" href="icon.png">
+<style>
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; color: #1f2328; background: #ffffff; margin: 0; line-height: 1.6; }
+main { max-width: 720px; margin: 0 auto; padding: 32px 20px 64px; }
+h1 { font-size: 1.8em; margin-top: 0.5em; }
+h2 { font-size: 1.25em; margin-top: 1.8em; border-bottom: 1px solid #d0d7de; padding-bottom: 0.25em; }
+a { color: #0969da; }
+ul { padding-left: 1.4em; }
+</style>
+</head>
+<body>
+<main>
+<p><a href="index.html">Shepherd</a></p>
+
+<h1>Shepherd privacy policy</h1>
+
+<p>Shepherd is a self-hosted parental web filter: a browser extension and a server that a parent or guardian runs.</p>
+
+<h2>What the extension collects</h2>
+<p>After the person using the browser agrees on the setup page, for web pages opened in that browser it collects:</p>
+<ul>
+<li>the page address (URL) and title</li>
+<li>text shown on the page, up to 20,000 characters at a time, and the page's content rating label</li>
+<li>clicks on "Proceed anyway" on a warning page</li>
+</ul>
+<p>It also stores the server URL, device key and that agreement in the browser. The last address opened in each tab is held in memory until the browser closes.</p>
+
+<h2>How it is used and shared</h2>
+<p>The data is sent to the Shepherd server address configured in the extension. Whether it is encrypted in transit depends on that address: an https:// address is encrypted, while an http:// address sends the data unencrypted. https is recommended. The server is chosen by whoever sets up the extension, not by Shepherd's developer. The data is used only to score pages, block sites and tell the parent or guardian. The developer of Shepherd receives none of it.</p>
+<p>The server operator (the parent or guardian) can read the log of addresses, titles, scores and reasons. Page text is scored and not saved in that log. If the operator turns on alerts, the address, score and reasons of flagged pages are sent to the notification service they chose (ntfy, a webhook or email).</p>
+<p>The data is not sold, not used for advertising or credit decisions, and not used for any other purpose. Use of information received from Chrome APIs adheres to the Chrome Web Store User Data Policy, including the Limited Use requirements.</p>
+
+<h2>Keeping and deleting</h2>
+<p>Data stays on the operator's server until the operator deletes it. Removing the extension stops collection.</p>
+
+<h2>Contact</h2>
+<p>Open an issue at <a href="https://github.com/selbereth/shepherd/issues">https://github.com/selbereth/shepherd/issues</a>.</p>
+</main>
+</body>
+</html>

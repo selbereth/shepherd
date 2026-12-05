@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shepherd</title>
+<link rel="icon" href="icon.png">
+<style>
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; color: #1f2328; background: #ffffff; margin: 0; line-height: 1.6; }
+main { max-width: 720px; margin: 0 auto; padding: 48px 20px 64px; }
+header { display: flex; align-items: center; gap: 16px; }
+header img { width: 64px; height: 64px; }
+h1 { font-size: 2em; margin: 0; }
+.tagline { color: #59636e; font-size: 1.1em; margin: 0.2em 0 0; }
+p { margin: 1em 0; }
+nav { margin-top: 2em; display: flex; flex-wrap: wrap; gap: 12px; }
+nav a { color: #0969da; text-decoration: none; border: 1px solid #d0d7de; border-radius: 6px; padding: 8px 14px; }
+nav a:hover { background: #f6f8fa; }
+</style>
+</head>
+<body>
+<main>
+<header>
+<img src="icon.png" alt="Shepherd icon">
+<div>
+<h1>Shepherd</h1>
+<p class="tagline">Self-hosted parental web filter</p>
+</div>
+</header>
+
+<p>Shepherd is a self-hosted parental web filter for families who run their own server.</p>
+<p>It requires a Shepherd server (<a href="https://github.com/selbereth/shepherd">https://github.com/selbereth/shepherd</a>). The server is not included: the user supplies their own, and the developer does not run it. An http:// address sends data unencrypted; https is recommended.</p>
+<p>After the user agrees on the setup page, Shepherd sends the address, title and visible text of pages to your family's server, which scores them, blocks banned and adult sites, blocks ads, trackers and malware, and lets the parent review activity and receive alerts. A badge shows when it is on.</p>
+<p>Nothing is sent to the developer.</p>
+
+<nav>
+<a href="privacy.html">Privacy policy</a>
+<a href="https://github.com/selbereth/shepherd">Source code</a>
+<a href="https://github.com/selbereth/shepherd/issues">Issues and contact</a>
+</nav>
+</main>
+</body>
+</html>
