@@ -8,7 +8,17 @@ async function cfg() {
   return chrome.storage.local.get(["server", "key"]);
 }
 
+const consented = async () => Boolean((await chrome.storage.local.get("consent")).consent);
+
+async function showState() {
+  const on = await consented();
+  await chrome.action.setBadgeText({ text: on ? "ON" : "OFF" });
+  await chrome.action.setBadgeBackgroundColor({ color: on ? "#1e7d50" : "#777777" });
+}
+
+// Every request to the server goes through here, so nothing is sent without consent.
 async function api(path, init = {}) {
+  if (!(await consented())) throw new Error("not agreed to yet");
   const { server, key } = await cfg();
   if (!server || !key) throw new Error("not configured");
   const res = await fetch(server.replace(/\/$/, "") + path, {
@@ -101,11 +111,16 @@ async function proceedPast(tabId) {
   return url;
 }
 
-chrome.runtime.onInstalled.addListener(() => {
+chrome.runtime.onInstalled.addListener(async () => {
   chrome.alarms.create("sync", { periodInMinutes: SYNC_MINUTES });
-  syncAll();
+  showState();
+  if (await consented()) syncAll();
+  else chrome.runtime.openOptionsPage();
 });
-chrome.runtime.onStartup.addListener(syncAll);
+chrome.runtime.onStartup.addListener(() => { showState(); syncAll(); });
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && (changes.consent || changes.server || changes.key)) { showState(); syncAll(); }
+});
 chrome.alarms.onAlarm.addListener((a) => a.name === "sync" && syncAll());
 
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {

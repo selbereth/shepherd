@@ -1,0 +1,7 @@
+{
+  "type": "object",
+  "properties": {
+    "server": { "type": "string", "description": "Shepherd server URL (https)" },
+    "key": { "type": "string", "description": "Device key from the server" }
+  }
+}

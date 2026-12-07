@@ -1,10 +1,17 @@
 {
   "manifest_version": 3,
   "name": "Shepherd",
-  "version": "0.2.1",
-  "description": "Reports pages to your shepherd server and blocks banned sites.",
+  "version": "0.3.1",
+  "description": "Parental web filter: sends pages to your family's own Shepherd server and blocks unsafe sites.",
+  "icons": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png" },
+  "action": {
+    "default_title": "Shepherd",
+    "default_popup": "popup.html",
+    "default_icon": { "16": "icons/16.png", "32": "icons/32.png" }
+  },
   "permissions": ["storage", "declarativeNetRequest", "alarms", "webNavigation"],
   "host_permissions": ["<all_urls>"],
+  "storage": { "managed_schema": "schema.json" },
   "background": { "service_worker": "background.js" },
   "content_scripts": [
     { "matches": ["http://*/*", "https://*/*"], "js": ["content.js"], "run_at": "document_idle" }

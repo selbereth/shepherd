@@ -69,7 +69,8 @@ The offline alert catches a laptop that is off, off the network, or whose extens
 ## Register a device
     curl -X POST localhost:8080/admin/devices -H "X-Admin-Key: $KEY" \
          -H 'Content-Type: application/json' -d '{"name":"kid-pc"}'
-Load `extension/` unpacked, open its options page, enter the server URL and the returned key.
+Load `extension/` unpacked, open its options page, enter the server URL and the returned key, and agree to the
+data notice. Any `http://` or `https://` address is accepted. A plain `http://` address (other than `localhost`) still saves, but with a warning that the data is unencrypted, so `https://` is recommended.
 
 ## Admin
 - `POST /admin/banned {"domain": "..."}` / `DELETE /admin/banned/{domain}`
