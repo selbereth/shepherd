@@ -125,20 +125,6 @@ From `server/`, with Rust installed:
 
 `score_pages` shows which scoring rule would catch a page. It prints scores and counts, never page text.
 
-### The old Python server
-Nothing in the Rust server, its tests, the Docker image or CI uses these, so they can be deleted:
-
-- `server/app/`
-- `server/tests/conftest.py` and `server/tests/test_api.py` (keep `server/tests/api.rs`)
-- `server/tools/` (`__init__.py`, `score_pages.py`, `parity.py`)
-- `server/requirements.txt`, `server/requirements-dev.txt` and `server/pytest.ini`
-
-Until then, you can check that both servers answer the same way: start each one on its own port with
-an empty data folder, the same admin key, `SHEPHERD_FEED_URL=""`, `SHEPHERD_ADS_FEED_URL=""` and no
-alert settings, then run (Python server first):
-
-    python3 tools/parity.py http://127.0.0.1:8001 http://127.0.0.1:8002 <admin key>
-
 ## Extension releases
 Every push to `main` that builds the extension publishes a GitHub release `extension-v<version>`
 (from `extension/manifest.json`) with `shepherd-extension-<version>.zip` attached. If that version
