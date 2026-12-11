@@ -1,0 +1,985 @@
+//! The HTTP layer. Status codes, error bodies and routing quirks follow the FastAPI server
+//! this replaces, so the extension and the dashboard cannot tell the two apart.
+//!
+//! Routing is done by hand on the percent-decoded path: that is what makes `%2F`, `HEAD`,
+//! the `Allow` header and the trailing-slash redirect come out the same as before.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
+use base64::Engine as _;
+use rusqlite::types::ValueRef;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
+use serde_json::{json, Map, Value};
+use subtle::ConstantTimeEq;
+use tower_http::compression::predicate::SizeAbove;
+use tower_http::compression::CompressionLayer;
+
+use crate::alerts::Alerter;
+use crate::config::{Config, MAX_TEXT_CHARS};
+use crate::db::{self, now};
+use crate::feeds::{self, Fetcher, Kind};
+use crate::{mcp, scoring, urlhost};
+
+const DASHBOARD: &str = include_str!("../static/index.html");
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RATING_CHARS: usize = 200;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub cfg: Arc<Config>,
+    pub alerts: Arc<Alerter>,
+    pub fetch: Fetcher,
+}
+
+impl AppState {
+    /// State with the real alert sender and feed downloader.
+    pub fn new(cfg: Config) -> Self {
+        let cfg = Arc::new(cfg);
+        AppState {
+            alerts: Arc::new(Alerter::new(cfg.clone())),
+            fetch: Arc::new(feeds::download),
+            cfg,
+        }
+    }
+}
+
+/// All routes, errors and gzip. The caller must have run `db::init`.
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .fallback(dispatch)
+        .with_state(state)
+        .layer(CompressionLayer::new().compress_when(SizeAbove::new(1000)))
+}
+
+// ---- errors ----
+
+enum ApiError {
+    /// `{"detail": "..."}`
+    Detail(StatusCode, String),
+    /// 422 with a list of `{type, loc, msg}`
+    Invalid(Vec<Value>),
+    Internal(anyhow::Error),
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        match self {
+            ApiError::Detail(status, msg) => {
+                (status, Json(json!({ "detail": msg }))).into_response()
+            }
+            ApiError::Invalid(errors) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({ "detail": errors })),
+            )
+                .into_response(),
+            ApiError::Internal(e) => {
+                tracing::error!("request failed: {e:#}");
+                (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response()
+            }
+        }
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        ApiError::Internal(e)
+    }
+}
+
+impl From<rusqlite::Error> for ApiError {
+    fn from(e: rusqlite::Error) -> Self {
+        ApiError::Internal(e.into())
+    }
+}
+
+fn detail(status: StatusCode, msg: &str) -> ApiError {
+    ApiError::Detail(status, msg.to_string())
+}
+
+fn problem(kind: &str, loc: Value, msg: &str) -> Value {
+    json!({ "type": kind, "loc": loc, "msg": msg })
+}
+
+type Reply = Result<Response, ApiError>;
+
+fn reply(value: Value) -> Reply {
+    Ok(Json(value).into_response())
+}
+
+fn ok() -> Reply {
+    reply(json!({ "ok": true }))
+}
+
+// ---- routing ----
+
+enum Route {
+    Dashboard,
+    Health,
+    Check,
+    Banned,
+    Adblock,
+    Proceed,
+    Devices,
+    Device(String),
+    Feeds,
+    FeedRefresh(String),
+    AdsAllow,
+    AdsAllowItem(String),
+    BanList,
+    BanItem(String),
+    Events,
+    Stats,
+    TestAlert,
+}
+
+impl Route {
+    fn find(path: &str) -> Option<Route> {
+        let parts: Vec<&str> = path.strip_prefix('/')?.split('/').collect();
+        Some(match parts.as_slice() {
+            [""] => Route::Dashboard,
+            ["health"] => Route::Health,
+            ["api", "check"] => Route::Check,
+            ["api", "banned"] => Route::Banned,
+            ["api", "adblock"] => Route::Adblock,
+            ["api", "proceed"] => Route::Proceed,
+            ["admin", "devices"] => Route::Devices,
+            ["admin", "devices", id] if !id.is_empty() => Route::Device(id.to_string()),
+            ["admin", "feeds"] => Route::Feeds,
+            ["admin", "feeds", kind, "refresh"] if !kind.is_empty() => {
+                Route::FeedRefresh(kind.to_string())
+            }
+            ["admin", "adblock", "allow"] => Route::AdsAllow,
+            ["admin", "adblock", "allow", d] if !d.is_empty() => Route::AdsAllowItem(d.to_string()),
+            ["admin", "banned"] => Route::BanList,
+            ["admin", "banned", d] if !d.is_empty() => Route::BanItem(d.to_string()),
+            ["admin", "events"] => Route::Events,
+            ["admin", "stats"] => Route::Stats,
+            ["admin", "alerts", "test"] => Route::TestAlert,
+            _ => return None,
+        })
+    }
+
+    fn accepts(&self, method: &Method) -> bool {
+        match self {
+            Route::Devices | Route::AdsAllow | Route::BanList => {
+                method == Method::GET || method == Method::POST
+            }
+            _ => method.as_str() == self.allow(),
+        }
+    }
+
+    /// The `Allow` header of a 405. Where a path has two methods the old server named only
+    /// the one it registered first.
+    fn allow(&self) -> &'static str {
+        match self {
+            Route::Check | Route::Proceed | Route::Devices => "POST",
+            Route::FeedRefresh(_) | Route::TestAlert => "POST",
+            Route::Device(_) | Route::AdsAllowItem(_) | Route::BanItem(_) => "DELETE",
+            _ => "GET",
+        }
+    }
+
+    fn takes_body(&self, method: &Method) -> bool {
+        method == Method::POST
+            && matches!(
+                self,
+                Route::Check | Route::Proceed | Route::Devices | Route::AdsAllow | Route::BanList
+            )
+    }
+}
+
+/// Percent-decoding; invalid UTF-8 is replaced and a stray `%` is kept as it is.
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let hex = |i: usize| bytes.get(i).and_then(|b| (*b as char).to_digit(16));
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let (Some(hi), Some(lo)) = (hex(i + 1), hex(i + 2)) {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Query parameters; the last value of a repeated name wins.
+fn parse_query(query: &str) -> HashMap<String, String> {
+    query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            (
+                percent_decode(&k.replace('+', " ")),
+                percent_decode(&v.replace('+', " ")),
+            )
+        })
+        .collect()
+}
+
+/// 307 for a known route with trailing slashes, otherwise 404.
+fn not_found(req: &Request, decoded: &str) -> Response {
+    if decoded.ends_with('/') && Route::find(decoded.trim_end_matches('/')).is_some() {
+        let mut location = req.uri().path().trim_end_matches('/').to_string();
+        if let Some(q) = req.uri().query() {
+            location = format!("{location}?{q}");
+        }
+        if let Some(host) = req
+            .headers()
+            .get(header::HOST)
+            .and_then(|h| h.to_str().ok())
+        {
+            location = format!("http://{host}{location}");
+        }
+        return (
+            StatusCode::TEMPORARY_REDIRECT,
+            [(header::LOCATION, location)],
+        )
+            .into_response();
+    }
+    detail(StatusCode::NOT_FOUND, "Not Found").into_response()
+}
+
+async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
+    let path = percent_decode(req.uri().path());
+    // Without a token there is no MCP server: the path is as unknown as any other.
+    if path == "/mcp" && !state.cfg.mcp_token.is_empty() {
+        return mcp::serve(state, req).await;
+    }
+    let Some(route) = Route::find(&path) else {
+        return not_found(&req, &path);
+    };
+    if !route.accepts(req.method()) {
+        let mut res = detail(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed").into_response();
+        res.headers_mut().insert(
+            header::ALLOW,
+            header::HeaderValue::from_static(route.allow()),
+        );
+        return res;
+    }
+
+    let (parts, body) = req.into_parts();
+    // An unreadable body is reported before the key is checked.
+    let body = if route.takes_body(&parts.method) {
+        match read_body(&parts.headers, body).await {
+            Ok(b) => b,
+            Err(e) => return e.into_response(),
+        }
+    } else {
+        Body::Missing
+    };
+    let query = parse_query(parts.uri.query().unwrap_or(""));
+
+    // Everything past this point touches the database or the network.
+    let task = tokio::task::spawn_blocking(move || {
+        handle(&state, route, &parts.method, &parts.headers, &query, body)
+    });
+    match task.await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => e.into_response(),
+        Err(e) => ApiError::Internal(e.into()).into_response(),
+    }
+}
+
+fn handle(
+    st: &AppState,
+    route: Route,
+    method: &Method,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+    body: Body,
+) -> Reply {
+    let post = method == Method::POST;
+    match route {
+        Route::Dashboard => Ok((
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            DASHBOARD,
+        )
+            .into_response()),
+        Route::Health => ok(),
+
+        Route::Check => {
+            let dev = device(st, headers)?;
+            check(st, &dev, body)
+        }
+        Route::Banned => {
+            device(st, headers)?;
+            banned(st)
+        }
+        Route::Adblock => {
+            device(st, headers)?;
+            adblock(st, query.get("since").map_or("", String::as_str))
+        }
+        Route::Proceed => {
+            let dev = device(st, headers)?;
+            proceed(st, &dev, body)
+        }
+
+        // Every remaining route is for the admin.
+        route => {
+            admin(st, headers)?;
+            match route {
+                Route::Devices if post => add_device(st, body),
+                Route::Devices => list_devices(st),
+                Route::Device(id) => delete_device(st, &id),
+                Route::Feeds => feed_status(st),
+                Route::FeedRefresh(kind) => feed_refresh(st, &kind),
+                Route::AdsAllow if post => add_ads_allow(st, body),
+                Route::AdsAllow => list_ads_allow(st),
+                Route::AdsAllowItem(domain) => remove_ads_allow(st, &domain),
+                Route::BanList if post => ban(st, body),
+                Route::BanList => list_banned(st),
+                Route::BanItem(domain) => unban(st, &domain),
+                Route::Events => events(st, query),
+                Route::Stats => stats(st, query),
+                Route::TestAlert => test_alert(st),
+                _ => Err(detail(StatusCode::NOT_FOUND, "Not Found")),
+            }
+        }
+    }
+}
+
+// ---- request bodies and query values ----
+
+enum Body {
+    Missing,
+    /// Sent with a Content-Type that is not JSON.
+    NotJson,
+    Json(Value),
+}
+
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    let Some(value) = headers.get(header::CONTENT_TYPE) else {
+        return true;
+    };
+    let value = String::from_utf8_lossy(value.as_bytes()).to_ascii_lowercase();
+    let essence = value.split(';').next().unwrap_or("").trim();
+    essence.is_empty()
+        || essence
+            .strip_prefix("application/")
+            .is_some_and(|sub| sub == "json" || sub.ends_with("+json"))
+}
+
+async fn read_body(headers: &HeaderMap, body: axum::body::Body) -> Result<Body, ApiError> {
+    let bytes = axum::body::to_bytes(body, MAX_BODY_BYTES)
+        .await
+        .map_err(|_| {
+            detail(
+                StatusCode::BAD_REQUEST,
+                "There was an error parsing the body",
+            )
+        })?;
+    if bytes.is_empty() {
+        return Ok(Body::Missing);
+    }
+    if !is_json_content_type(headers) {
+        return Ok(Body::NotJson);
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| {
+        detail(
+            StatusCode::BAD_REQUEST,
+            "There was an error parsing the body",
+        )
+    })?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    serde_json::from_str(text).map(Body::Json).map_err(|e| {
+        let line_start: usize = text
+            .split_inclusive('\n')
+            .take(e.line().saturating_sub(1))
+            .map(str::len)
+            .sum();
+        let position = line_start + e.column().saturating_sub(1);
+        ApiError::Invalid(vec![problem(
+            "json_invalid",
+            json!(["body", position]),
+            "JSON decode error",
+        )])
+    })
+}
+
+/// String fields of a JSON object body, collecting every problem before failing.
+struct Fields {
+    map: Map<String, Value>,
+    errors: Vec<Value>,
+}
+
+impl Fields {
+    fn new(body: Body) -> Result<Fields, ApiError> {
+        match body {
+            Body::Json(Value::Object(map)) => Ok(Fields {
+                map,
+                errors: Vec::new(),
+            }),
+            Body::Missing | Body::Json(Value::Null) => Err(ApiError::Invalid(vec![problem(
+                "missing",
+                json!(["body"]),
+                "Field required",
+            )])),
+            _ => Err(ApiError::Invalid(vec![problem(
+                "model_attributes_type",
+                json!(["body"]),
+                "Input should be a valid dictionary or object to extract fields from",
+            )])),
+        }
+    }
+
+    /// `default: None` makes the field required.
+    fn string(&mut self, name: &str, default: Option<&str>, max_chars: Option<usize>) -> String {
+        let error = match self.map.remove(name) {
+            Some(Value::String(s)) => match max_chars {
+                Some(max) if s.chars().count() > max => (
+                    "string_too_long",
+                    format!("String should have at most {max} characters"),
+                ),
+                _ => return s,
+            },
+            Some(_) => ("string_type", "Input should be a valid string".to_string()),
+            None => match default {
+                Some(d) => return d.to_string(),
+                None => ("missing", "Field required".to_string()),
+            },
+        };
+        self.errors
+            .push(problem(error.0, json!(["body", name]), &error.1));
+        String::new()
+    }
+
+    fn finish(self) -> Result<(), ApiError> {
+        if self.errors.is_empty() {
+            Ok(())
+        } else {
+            Err(ApiError::Invalid(self.errors))
+        }
+    }
+}
+
+/// Drop the underscores Python allows between digits; `None` if one is anywhere else.
+fn strip_underscores(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    for (i, c) in b.iter().enumerate() {
+        let digit = |j: usize| b.get(j).is_some_and(u8::is_ascii_digit);
+        if *c == b'_' && !(i > 0 && digit(i - 1) && digit(i + 1)) {
+            return None;
+        }
+    }
+    Some(s.replace('_', ""))
+}
+
+/// An integer as pydantic reads one ("1", " +1 ", "1_000", "1.0"). Returns the sign and the
+/// digits' value, `None` for the value if it does not fit in an i64.
+fn parse_int(s: &str) -> Option<(bool, Option<i64>)> {
+    let s = strip_underscores(s.trim())?;
+    let whole = match s.split_once('.') {
+        Some((whole, zeros)) if !zeros.is_empty() && zeros.bytes().all(|b| b == b'0') => whole,
+        Some(_) => return None,
+        None => s.as_str(),
+    };
+    let digits = whole.strip_prefix(['+', '-']).unwrap_or(whole);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((whole.starts_with('-'), whole.parse().ok()))
+}
+
+fn parse_float(s: &str) -> Option<f64> {
+    strip_underscores(s.trim())?.parse().ok()
+}
+
+fn float_problem(name: &str) -> Value {
+    problem(
+        "float_parsing",
+        json!(["query", name]),
+        "Input should be a valid number, unable to parse string as a number",
+    )
+}
+
+// ---- auth ----
+
+struct Device {
+    id: String,
+    name: String,
+}
+
+fn header_bytes<'a>(headers: &'a HeaderMap, name: &str) -> &'a [u8] {
+    headers.get(name).map_or(&[], |v| v.as_bytes())
+}
+
+fn admin(st: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    let given = header_bytes(headers, "x-admin-key");
+    if bool::from(given.ct_eq(st.cfg.admin_key.as_bytes())) {
+        Ok(())
+    } else {
+        Err(detail(StatusCode::UNAUTHORIZED, "bad admin key"))
+    }
+}
+
+/// Authenticate a client and record that it checked in.
+fn device(st: &AppState, headers: &HeaderMap) -> Result<Device, ApiError> {
+    let key = String::from_utf8_lossy(header_bytes(headers, "x-device-key"));
+    let db = db::open(&st.cfg)?;
+    let dev = db
+        .query_row(
+            "SELECT id, name FROM devices WHERE key = ?",
+            [key.as_ref()],
+            |r| {
+                Ok(Device {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| detail(StatusCode::UNAUTHORIZED, "unknown device"))?;
+    db.execute(
+        "UPDATE devices SET last_seen = ? WHERE id = ?",
+        params![now(), dev.id],
+    )?;
+    Ok(dev)
+}
+
+// ---- database helpers ----
+
+/// Rows as JSON objects keyed by column name.
+pub(crate) fn rows(
+    db: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> rusqlite::Result<Vec<Value>> {
+    let mut stmt = db.prepare(sql)?;
+    let names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+    let mapped = stmt.query_map(params, |row| {
+        let mut object = Map::new();
+        for (i, name) in names.iter().enumerate() {
+            let value = match row.get_ref(i)? {
+                ValueRef::Null => Value::Null,
+                ValueRef::Integer(n) => Value::from(n),
+                ValueRef::Real(f) => Value::from(f),
+                ValueRef::Text(t) | ValueRef::Blob(t) => {
+                    Value::from(String::from_utf8_lossy(t).into_owned())
+                }
+            };
+            object.insert(name.clone(), value);
+        }
+        Ok(Value::Object(object))
+    })?;
+    mapped.collect()
+}
+
+fn strings(db: &Connection, sql: &str) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = db.prepare(sql)?;
+    let mapped = stmt.query_map([], |r| r.get(0))?;
+    mapped.collect()
+}
+
+/// Why the domain, or a parent of it, is banned (`None` if it is not).
+fn is_banned(db: &Connection, domain: &str) -> rusqlite::Result<Option<&'static str>> {
+    let mut candidates: Vec<&str> = std::iter::once(0)
+        .chain(domain.match_indices('.').map(|(i, _)| i + 1))
+        .map(|start| &domain[start..])
+        .collect();
+    // The last candidate is the bare top-level label, unless that is all there is.
+    if candidates.len() > 1 {
+        candidates.pop();
+    }
+    let marks = vec!["?"; candidates.len()].join(",");
+    for (table, reason) in [
+        ("banned_domains", "banned domain"),
+        ("feed_domains", "on adult site list"),
+    ] {
+        let sql = format!("SELECT 1 FROM {table} WHERE domain IN ({marks})");
+        if db.prepare(&sql)?.exists(params_from_iter(&candidates))? {
+            return Ok(Some(reason));
+        }
+    }
+    Ok(None)
+}
+
+const INSERT_EVENT: &str =
+    "INSERT INTO events (device_id, ts, url, domain, title, score, verdict, reasons) \
+     VALUES (?,?,?,?,?,?,?,?)";
+
+// ---- client API (extension / android app) ----
+
+fn check(st: &AppState, dev: &Device, body: Body) -> Reply {
+    let mut f = Fields::new(body)?;
+    let url = f.string("url", None, None);
+    let title = f.string("title", Some(""), None);
+    let text = f.string("text", Some(""), Some(MAX_TEXT_CHARS));
+    // The page's <meta name="rating"> label, if any.
+    let rating = f.string("rating", Some(""), Some(MAX_RATING_CHARS));
+    f.finish()?;
+
+    let domain = urlhost::domain_of(&url);
+    let mut db = db::open(&st.cfg)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (score, reasons, verdict) = match is_banned(&tx, &domain)? {
+        Some(reason) => (100, vec![reason.to_string()], "block"),
+        None => {
+            let res = scoring::score_page(&url, &title, &text, &rating);
+            let verdict = scoring::verdict_for(res.score, st.cfg.warn_score, st.cfg.block_score);
+            if verdict == "block" && st.cfg.auto_ban && !domain.is_empty() {
+                tx.execute(
+                    "INSERT OR IGNORE INTO banned_domains VALUES (?, ?, ?)",
+                    params![domain, format!("auto: {}", res.reasons.join("; ")), now()],
+                )?;
+            }
+            (res.score, res.reasons, verdict)
+        }
+    };
+    // Single-page apps re-report the same URL as content loads; don't log an identical result again.
+    let last: Option<(f64, i64, String)> = tx
+        .query_row(
+            "SELECT ts, score, verdict FROM events WHERE device_id = ? AND url = ? ORDER BY ts DESC LIMIT 1",
+            params![dev.id, url],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let repeat = last.is_some_and(|(ts, last_score, last_verdict)| {
+        last_verdict == verdict && last_score == score && now() - ts < 300.0
+    });
+    if !repeat {
+        tx.execute(
+            INSERT_EVENT,
+            params![
+                dev.id,
+                now(),
+                url,
+                domain,
+                title,
+                score,
+                verdict,
+                reasons.join("; ")
+            ],
+        )?;
+    }
+    tx.commit()?;
+
+    if verdict != "allow" && st.alerts.should_alert(verdict) {
+        // Not awaited: the response must not wait for a slow alert channel.
+        let alerts = st.alerts.clone();
+        let name = dev.name.clone();
+        let reasons = reasons.clone();
+        tokio::task::spawn_blocking(move || {
+            alerts.notify_event(&name, &url, &domain, verdict, score, &reasons)
+        });
+    }
+    reply(json!({ "verdict": verdict, "score": score, "reasons": reasons }))
+}
+
+fn banned(st: &AppState) -> Reply {
+    let db = db::open(&st.cfg)?;
+    let domains = strings(&db, "SELECT domain FROM banned_domains ORDER BY domain")?;
+    reply(json!({ "domains": domains }))
+}
+
+fn under(domain: &str, parent: &str) -> bool {
+    domain
+        .strip_suffix(parent)
+        .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+}
+
+/// Ad/tracker/malware domains for the extension. Sends the list only when it changed since `since`.
+fn adblock(st: &AppState, since: &str) -> Reply {
+    let db = db::open(&st.cfg)?;
+    let version: String = db
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'adblock_rev'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or_else(|| "0".to_string());
+    if since == version {
+        return reply(json!({ "version": version, "domains": null }));
+    }
+    let allow = strings(&db, "SELECT domain FROM ads_allow")?;
+    let mut domains = strings(&db, "SELECT domain FROM ads_domains ORDER BY domain")?;
+    domains.retain(|d| !allow.iter().any(|a| under(d, a)));
+    reply(json!({ "version": version, "domains": domains }))
+}
+
+/// The user clicked 'proceed anyway' past an ad/tracker/malware block; keep a record.
+fn proceed(st: &AppState, dev: &Device, body: Body) -> Reply {
+    let mut f = Fields::new(body)?;
+    let url = f.string("url", None, None);
+    f.finish()?;
+    let db = db::open(&st.cfg)?;
+    db.execute(
+        INSERT_EVENT,
+        params![
+            dev.id,
+            now(),
+            url,
+            urlhost::domain_of(&url),
+            "",
+            0,
+            "allow",
+            "proceeded past ad/tracker/malware block"
+        ],
+    )?;
+    ok()
+}
+
+// ---- admin API ----
+
+fn add_device(st: &AppState, body: Body) -> Reply {
+    let mut f = Fields::new(body)?;
+    let name = f.string("name", None, None);
+    let kind = f.string("kind", Some("browser"), None);
+    f.finish()?;
+    let id: String = rand::random::<[u8; 4]>()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+    let db = db::open(&st.cfg)?;
+    db.execute(
+        "INSERT INTO devices (id, name, kind, key, created_at) VALUES (?,?,?,?,?)",
+        params![id, name, kind, key, now()],
+    )?;
+    reply(json!({ "id": id, "key": key }))
+}
+
+fn list_devices(st: &AppState) -> Reply {
+    let db = db::open(&st.cfg)?;
+    let devices = rows(
+        &db,
+        "SELECT id, name, kind, created_at, last_seen FROM devices ORDER BY created_at",
+        [],
+    )?;
+    reply(Value::Array(devices))
+}
+
+fn delete_device(st: &AppState, id: &str) -> Reply {
+    let db = db::open(&st.cfg)?;
+    db.execute("DELETE FROM devices WHERE id = ?", [id])?;
+    st.alerts.forget(id);
+    ok()
+}
+
+fn feed_status(st: &AppState) -> Reply {
+    let mut out = Map::new();
+    for kind in Kind::ALL {
+        let status = feeds::status(&st.cfg, kind)?;
+        out.insert(
+            kind.name().to_string(),
+            serde_json::to_value(status).map_err(anyhow::Error::from)?,
+        );
+    }
+    reply(Value::Object(out))
+}
+
+fn feed_refresh(st: &AppState, name: &str) -> Reply {
+    let kind =
+        Kind::from_name(name).ok_or_else(|| detail(StatusCode::NOT_FOUND, "unknown feed"))?;
+    if feeds::url(&st.cfg, kind).is_empty() {
+        return Err(detail(
+            StatusCode::BAD_REQUEST,
+            "feed is turned off (its URL setting is empty)",
+        ));
+    }
+    if let Err(e) = feeds::refresh(&st.cfg, kind, &st.fetch) {
+        feeds::record_error(&st.cfg, kind, &format!("{e:#}"))?;
+        return Err(ApiError::Detail(
+            StatusCode::BAD_GATEWAY,
+            format!("download failed: {e:#}"),
+        ));
+    }
+    let status = feeds::status(&st.cfg, kind)?;
+    reply(serde_json::to_value(status).map_err(anyhow::Error::from)?)
+}
+
+fn list_ads_allow(st: &AppState) -> Reply {
+    let db = db::open(&st.cfg)?;
+    let list = rows(
+        &db,
+        "SELECT domain, added_at FROM ads_allow ORDER BY domain",
+        [],
+    )?;
+    reply(Value::Array(list))
+}
+
+/// The body of both "ban a domain" and "allow an ad domain".
+fn domain_body(body: Body) -> Result<(String, String), ApiError> {
+    let mut f = Fields::new(body)?;
+    let domain = f.string("domain", None, None);
+    let reason = f.string("reason", Some("manual"), None);
+    f.finish()?;
+    Ok((domain, reason))
+}
+
+fn without_www(domain: &str) -> &str {
+    domain.strip_prefix("www.").unwrap_or(domain)
+}
+
+fn add_ads_allow(st: &AppState, body: Body) -> Reply {
+    let (domain, _) = domain_body(body)?;
+    let domain = domain.trim().to_lowercase();
+    let domain = without_www(&domain);
+    if domain.is_empty() {
+        return Err(detail(StatusCode::BAD_REQUEST, "domain required"));
+    }
+    let mut db = db::open(&st.cfg)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "INSERT OR REPLACE INTO ads_allow VALUES (?, ?)",
+        params![domain, now()],
+    )?;
+    feeds::bump_rev(&tx)?;
+    tx.commit()?;
+    ok()
+}
+
+fn remove_ads_allow(st: &AppState, domain: &str) -> Reply {
+    let mut db = db::open(&st.cfg)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "DELETE FROM ads_allow WHERE domain = ?",
+        [domain.to_lowercase()],
+    )?;
+    feeds::bump_rev(&tx)?;
+    tx.commit()?;
+    ok()
+}
+
+fn list_banned(st: &AppState) -> Reply {
+    let db = db::open(&st.cfg)?;
+    let list = rows(
+        &db,
+        "SELECT domain, reason, added_at FROM banned_domains ORDER BY domain",
+        [],
+    )?;
+    reply(Value::Array(list))
+}
+
+fn ban(st: &AppState, body: Body) -> Reply {
+    let (domain, reason) = domain_body(body)?;
+    let domain = domain.to_lowercase();
+    let db = db::open(&st.cfg)?;
+    db.execute(
+        "INSERT OR REPLACE INTO banned_domains VALUES (?,?,?)",
+        params![without_www(&domain), reason, now()],
+    )?;
+    ok()
+}
+
+fn unban(st: &AppState, domain: &str) -> Reply {
+    let db = db::open(&st.cfg)?;
+    db.execute(
+        "DELETE FROM banned_domains WHERE domain = ?",
+        [domain.to_lowercase()],
+    )?;
+    ok()
+}
+
+fn events(st: &AppState, query: &HashMap<String, String>) -> Reply {
+    use rusqlite::types::Value as Sql;
+
+    let mut errors = Vec::new();
+    let mut limit = Some(100);
+    if let Some(raw) = query.get("limit") {
+        match parse_int(raw) {
+            Some((_, Some(n))) => limit = Some(n.min(2000)),
+            Some((false, None)) => limit = Some(2000),
+            // Too negative for SQLite: a server error, as before.
+            Some((true, None)) => limit = None,
+            None => errors.push(problem(
+                "int_parsing",
+                json!(["query", "limit"]),
+                "Input should be a valid integer, unable to parse string as an integer",
+            )),
+        }
+    }
+    let mut days = None;
+    if let Some(raw) = query.get("days") {
+        match parse_float(raw) {
+            Some(d) => days = Some(d),
+            None => errors.push(float_problem("days")),
+        }
+    }
+    if !errors.is_empty() {
+        return Err(ApiError::Invalid(errors));
+    }
+    let limit = limit.ok_or_else(|| anyhow::anyhow!("limit out of range"))?;
+
+    let mut sql = String::from(
+        "SELECT e.*, d.name AS device_name FROM events e LEFT JOIN devices d ON d.id = e.device_id",
+    );
+    let mut wheres = Vec::new();
+    let mut args = Vec::new();
+    if let Some(verdict) = query.get("verdict").filter(|v| !v.is_empty()) {
+        wheres.push("e.verdict = ?");
+        args.push(Sql::Text(verdict.clone()));
+    }
+    if let Some(days) = days.filter(|d| *d != 0.0) {
+        wheres.push("e.ts > ?");
+        args.push(Sql::Real(now() - days * 86400.0));
+    }
+    if !wheres.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&wheres.join(" AND "));
+    }
+    sql.push_str(" ORDER BY e.ts DESC LIMIT ?");
+    args.push(Sql::Integer(limit));
+    let db = db::open(&st.cfg)?;
+    reply(Value::Array(rows(&db, &sql, params_from_iter(args))?))
+}
+
+fn stats(st: &AppState, query: &HashMap<String, String>) -> Reply {
+    let days = match query.get("days") {
+        Some(raw) => {
+            parse_float(raw).ok_or_else(|| ApiError::Invalid(vec![float_problem("days")]))?
+        }
+        None => 1.0,
+    };
+    let since = now() - days * 86400.0;
+    let db = db::open(&st.cfg)?;
+    let mut period = json!({ "allow": 0, "warn": 0, "block": 0 });
+    for row in rows(
+        &db,
+        "SELECT verdict, COUNT(*) n FROM events WHERE ts > ? GROUP BY verdict",
+        [since],
+    )? {
+        if let Some(slot) = row["verdict"].as_str().and_then(|v| period.get_mut(v)) {
+            *slot = row["n"].clone();
+        }
+    }
+    let top = rows(
+        &db,
+        "SELECT domain, COUNT(*) n FROM events WHERE ts > ? AND verdict != 'allow' GROUP BY domain ORDER BY n DESC LIMIT 5",
+        [since],
+    )?;
+    reply(json!({
+        "period": period,
+        "top_domains": top,
+        "alert_channels": st.alerts.configured(),
+        "offline_minutes": st.cfg.offline_minutes,
+    }))
+}
+
+fn test_alert(st: &AppState) -> Reply {
+    let channels = st.alerts.configured();
+    if channels.is_empty() {
+        return Err(detail(
+            StatusCode::BAD_REQUEST,
+            "no alert channel configured",
+        ));
+    }
+    st.alerts.send(
+        "Shepherd test alert",
+        "If you can read this, alerts are working.",
+        "default",
+    );
+    reply(json!({ "sent_to": channels }))
+}

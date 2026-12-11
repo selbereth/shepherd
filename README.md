@@ -3,7 +3,7 @@
 Self-hosted child filter. Clients (Chrome/Brave extension now, Android app later) report
 pages to your server; the server scores them, stores everything, and pushes a domain ban list back.
 
-- `server/` – FastAPI + SQLite. Rule-based page scoring, device keys, ban list, event log.
+- `server/` – Rust + SQLite. Rule-based page scoring, device keys, ban list, event log.
 - `extension/` – MV3 extension: sends page text for scoring, blocks banned domains via declarativeNetRequest.
 
 ## Run the server
@@ -30,11 +30,9 @@ services:
       SHEPHERD_ALERT_ON: "block"     # "block" or "warn" (warn also alerts on suspicious pages)
       SHEPHERD_OFFLINE_MINUTES: "15" # alert if a device stops checking in; 0 disables
       SHEPHERD_FEED_DAYS: "7"        # re-download the published adult-site list this often
+      SHEPHERD_MCP_TOKEN: ""         # optional: lets Claude read activity, see "Ask Claude" below
     volumes:
       - ./data:/data                 # SQLite database lives here
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8080/docs')"]
-      interval: 30s
 ```
 
 Then `docker compose up -d`. The container starts as root only to fix ownership of `/data`,
@@ -43,10 +41,50 @@ then drops to `PUID:PGID`, so files in `./data` belong to your user.
 To build from source instead, put `SHEPHERD_ADMIN_KEY`, `PUID` and `PGID` in a `.env` file and run
 `docker compose up -d --build` with the compose file in this repo.
 
+### Upgrading from the Python server
+The server has been rewritten in Rust. **If you already run Shepherd, edit your compose file or
+Portainer stack before starting the new image: delete the old `healthcheck:` block.** It runs Python,
+which the image no longer contains, and it overrides the image's own health check, so the container
+would be reported unhealthy.
+
+Then `docker compose pull && docker compose up -d` (or `docker compose up -d --build` from source).
+Your `./data` folder, settings, device keys and extensions need no change. The generated API pages
+(`/docs`, `/redoc`, `/openapi.json`) are gone, and the SMTP server's certificate is now verified, so
+a mail relay with a self-signed certificate stops working.
+
+To roll back, set the image to the previous `sha-...` tag and restore the old `healthcheck:` block.
+
 ## Dashboard
 Open `http://<server>:8080/` and sign in with your admin key. It shows what was blocked or flagged,
 lets you ban or unban sites, add and remove devices, and send a test alert. Put it behind HTTPS
 (a reverse proxy) if you expose it beyond your home network.
+
+## Ask Claude what your kids have been up to
+The server has a read-only [MCP](https://modelcontextprotocol.io) endpoint at `/mcp`, so you can ask
+Claude things like "what have my kids been up to this week?". It can list devices, summarise activity
+and list visited pages. It cannot change anything. It is off until you set a token.
+
+> **Warning:** anyone who has this token can read your children's browsing history: every logged
+> URL and page title. Treat it like a password, only send it over HTTPS, and change it if it leaks.
+> What Claude reads is sent to Anthropic as part of your conversation.
+
+1. Make a token: `openssl rand -hex 32`
+2. Set it as `SHEPHERD_MCP_TOKEN` (in `.env` with this repo's compose file) and run
+   `docker compose up -d`. It must be at least 32 characters and differ from the admin key, or the
+   server will not start. Leave it empty to turn `/mcp` off.
+3. Connect Claude.
+
+**Claude Code:**
+
+    claude mcp add --transport http shepherd <url>/mcp --header "Authorization: Bearer <token>"
+
+`<url>` is your server, for example `https://shepherd.example.com`, or `http://localhost:8080` on the
+same machine.
+
+**claude.ai (web):** add a custom connector with the URL `https://<your host>/mcp`, choose API key
+authentication, and have the key sent as the header `Authorization: Bearer <token>`. Claude connects
+from Anthropic's servers, so the address must be reachable from the internet over HTTPS. In your
+reverse proxy, forward **only** the path `/mcp`, so the dashboard and admin API stay private.
 
 ## Alerts
 Configure one or more channels; unset ones are skipped.
@@ -76,6 +114,30 @@ data notice. Any `http://` or `https://` address is accepted. A plain `http://` 
 - `POST /admin/banned {"domain": "..."}` / `DELETE /admin/banned/{domain}`
 - `GET /admin/events?verdict=block`
 - `SHEPHERD_AUTO_BAN=true` bans a domain automatically when a page scores as block.
+
+## Develop the server
+From `server/`, with Rust installed:
+
+    cargo test
+    cargo clippy --all-targets -- -D warnings
+    SHEPHERD_ADMIN_KEY=dev cargo run --bin shepherd     # http://localhost:8080, data in ./data
+    cargo run --bin score_pages -- https://example.com/page saved_page.html
+
+`score_pages` shows which scoring rule would catch a page. It prints scores and counts, never page text.
+
+### The old Python server
+Nothing in the Rust server, its tests, the Docker image or CI uses these, so they can be deleted:
+
+- `server/app/`
+- `server/tests/conftest.py` and `server/tests/test_api.py` (keep `server/tests/api.rs`)
+- `server/tools/` (`__init__.py`, `score_pages.py`, `parity.py`)
+- `server/requirements.txt`, `server/requirements-dev.txt` and `server/pytest.ini`
+
+Until then, you can check that both servers answer the same way: start each one on its own port with
+an empty data folder, the same admin key, `SHEPHERD_FEED_URL=""`, `SHEPHERD_ADS_FEED_URL=""` and no
+alert settings, then run (Python server first):
+
+    python3 tools/parity.py http://127.0.0.1:8001 http://127.0.0.1:8002 <admin key>
 
 ## Extension releases
 Every push to `main` that builds the extension publishes a GitHub release `extension-v<version>`

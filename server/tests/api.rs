@@ -1,0 +1,767 @@
+//! HTTP API tests. Each test has its own database; nothing touches the network.
+
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use axum::Router;
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use shepherd::alerts::{Alerter, SendFn};
+use shepherd::api::{router, AppState};
+use shepherd::config::Config;
+use shepherd::db;
+use shepherd::feeds::{self, Fetcher};
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+const ADMIN: (&str, &str) = ("X-Admin-Key", "test-admin");
+
+/// (title, body, priority)
+type Sent = Arc<Mutex<Vec<(String, String, String)>>>;
+
+struct App {
+    state: AppState,
+    router: Router,
+    sent: Sent,
+    /// What the fake downloader returns.
+    feed: Arc<Mutex<String>>,
+    _dir: TempDir,
+}
+
+struct Device {
+    id: String,
+    key: String,
+}
+
+fn app() -> App {
+    app_with(|_| {})
+}
+
+fn app_with(configure: impl FnOnce(&mut Config)) -> App {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = Config {
+        data_dir: dir.path().to_path_buf(),
+        admin_key: ADMIN.1.to_string(),
+        feed_url: String::new(),
+        ads_feed_url: String::new(),
+        ..Config::default()
+    };
+    configure(&mut cfg);
+    db::init(&cfg).unwrap();
+    let cfg = Arc::new(cfg);
+
+    let sent: Sent = Arc::default();
+    let record = sent.clone();
+    let sender: SendFn = Arc::new(move |title: &str, body: &str, priority: &str| {
+        record
+            .lock()
+            .unwrap()
+            .push((title.into(), body.into(), priority.into()));
+    });
+    let feed: Arc<Mutex<String>> = Arc::default();
+    let source = feed.clone();
+    let fetch: Fetcher = Arc::new(move |_: &str| Ok(source.lock().unwrap().clone()));
+
+    let state = AppState {
+        alerts: Arc::new(Alerter::with_sender(cfg.clone(), sender)),
+        cfg,
+        fetch,
+    };
+    App {
+        router: router(state.clone()),
+        state,
+        sent,
+        feed,
+        _dir: dir,
+    }
+}
+
+impl App {
+    async fn request(
+        &self,
+        method: Method,
+        uri: &str,
+        header: Option<(&str, &str)>,
+        body: Option<Value>,
+    ) -> (StatusCode, String) {
+        let mut req = Request::builder().method(method).uri(uri);
+        if let Some((name, value)) = header {
+            req = req.header(name, value);
+        }
+        let body = match body {
+            Some(json) => {
+                req = req.header("Content-Type", "application/json");
+                Body::from(json.to_string())
+            }
+            None => Body::empty(),
+        };
+        let res = self
+            .router
+            .clone()
+            .oneshot(req.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    async fn admin_get(&self, uri: &str) -> Value {
+        let (_, text) = self.request(Method::GET, uri, Some(ADMIN), None).await;
+        serde_json::from_str(&text).unwrap()
+    }
+
+    async fn admin_post(&self, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let (status, text) = self.request(Method::POST, uri, Some(ADMIN), body).await;
+        (status, serde_json::from_str(&text).unwrap())
+    }
+
+    async fn admin_delete(&self, uri: &str) {
+        let (status, _) = self.request(Method::DELETE, uri, Some(ADMIN), None).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    async fn add_device(&self, name: &str) -> Device {
+        let (_, v) = self
+            .admin_post("/admin/devices", Some(json!({ "name": name })))
+            .await;
+        Device {
+            id: v["id"].as_str().unwrap().to_string(),
+            key: v["key"].as_str().unwrap().to_string(),
+        }
+    }
+
+    async fn device_get(&self, dev: &Device, uri: &str) -> Value {
+        let header = Some(("X-Device-Key", dev.key.as_str()));
+        let (_, text) = self.request(Method::GET, uri, header, None).await;
+        serde_json::from_str(&text).unwrap()
+    }
+
+    async fn device_post(&self, dev: &Device, uri: &str, body: Value) -> Value {
+        let header = Some(("X-Device-Key", dev.key.as_str()));
+        let (_, text) = self.request(Method::POST, uri, header, Some(body)).await;
+        serde_json::from_str(&text).unwrap()
+    }
+
+    async fn check(&self, dev: &Device, url: &str, text: &str) -> Value {
+        self.device_post(dev, "/api/check", json!({ "url": url, "text": text }))
+            .await
+    }
+
+    fn sent(&self) -> Vec<(String, String, String)> {
+        self.sent.lock().unwrap().clone()
+    }
+
+    /// Alerts go out after the response: wait for `n` of them, then a little longer so that
+    /// an unwanted extra one would show up too.
+    async fn alerts_after_waiting_for(&self, n: usize) -> Vec<(String, String, String)> {
+        for _ in 0..500 {
+            if self.sent().len() >= n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        self.sent()
+    }
+
+    fn sql(&self, sql: &str) {
+        db::open(&self.state.cfg).unwrap().execute(sql, []).unwrap();
+    }
+}
+
+fn list(v: &Value) -> &Vec<Value> {
+    v.as_array().unwrap()
+}
+
+fn contains(v: &Value, s: &str) -> bool {
+    list(v).iter().any(|x| x == s)
+}
+
+fn hosts_file(domains: &[String]) -> String {
+    domains
+        .iter()
+        .map(|d| format!("0.0.0.0 {d}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn test_requires_keys() {
+    let app = app();
+    let body = Some(json!({ "url": "https://a.com" }));
+    let (status, _) = app.request(Method::POST, "/api/check", None, body).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = app.request(Method::GET, "/admin/events", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn test_clean_page_allowed() {
+    let app = app();
+    let dev = app.add_device("t").await;
+    let r = app
+        .check(&dev, "https://example.com", "pasta recipes")
+        .await;
+    assert_eq!(r["verdict"], "allow");
+}
+
+#[tokio::test]
+async fn test_bad_content_flagged() {
+    let app = app();
+    let dev = app.add_device("t").await;
+    let r = app
+        .check(&dev, "https://x.example", "nsfw porn hentai nude")
+        .await;
+    assert!(r["verdict"] == "warn" || r["verdict"] == "block");
+    assert!(!list(&r["reasons"]).is_empty());
+}
+
+#[tokio::test]
+async fn test_banned_domain_includes_subdomains() {
+    let app = app();
+    let dev = app.add_device("t").await;
+    app.admin_post("/admin/banned", Some(json!({ "domain": "bad.test" })))
+        .await;
+    let r = app.check(&dev, "https://www.sub.bad.test/x", "").await;
+    assert_eq!(r["verdict"], "block");
+    let banned = app.device_get(&dev, "/api/banned").await;
+    assert!(contains(&banned["domains"], "bad.test"));
+    app.admin_delete("/admin/banned/bad.test").await;
+    let r = app.check(&dev, "https://bad.test", "").await;
+    assert_eq!(r["verdict"], "allow");
+}
+
+// ---- alerts, heartbeat, dashboard endpoints ----
+
+#[tokio::test]
+async fn test_block_triggers_one_alert_with_cooldown() {
+    let app = app();
+    let dev = app.add_device("t").await;
+    app.admin_post("/admin/banned", Some(json!({ "domain": "alert.test" })))
+        .await;
+    app.check(&dev, "https://alert.test/a", "").await;
+    // same device+domain: suppressed by cooldown
+    app.check(&dev, "https://alert.test/b", "").await;
+    let sent = app.alerts_after_waiting_for(1).await;
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].0.contains("alert.test"));
+    assert_eq!(sent[0].2, "high");
+}
+
+#[tokio::test]
+async fn test_warn_alerts_only_when_enabled() {
+    let text = "nsfw porn hentai nude";
+
+    let blocks_only = app_with(|c| c.alert_on = "block".into());
+    let dev = blocks_only.add_device("t").await;
+    let r = blocks_only.check(&dev, "https://w1.example", text).await;
+    assert_eq!(r["verdict"], "warn");
+    assert!(blocks_only.alerts_after_waiting_for(0).await.is_empty());
+
+    let warns_too = app_with(|c| c.alert_on = "warn".into());
+    let dev = warns_too.add_device("t").await;
+    warns_too.check(&dev, "https://w2.example", text).await;
+    assert_eq!(warns_too.alerts_after_waiting_for(1).await.len(), 1);
+}
+
+#[tokio::test]
+async fn test_offline_and_back_online() {
+    let app = app();
+    let dev = app.add_device("laptop").await;
+    app.device_get(&dev, "/api/banned").await; // heartbeat
+    app.state.alerts.check_offline().unwrap();
+    assert!(app.sent().is_empty());
+    app.sql(&format!(
+        "UPDATE devices SET last_seen = last_seen - 3600 WHERE id = '{}'",
+        dev.id
+    ));
+    app.state.alerts.check_offline().unwrap();
+    app.state.alerts.check_offline().unwrap(); // only one alert until it returns
+    let titles: Vec<String> = app.sent().into_iter().map(|s| s.0).collect();
+    assert_eq!(titles, ["laptop stopped checking in"]);
+    app.device_get(&dev, "/api/banned").await;
+    app.state.alerts.check_offline().unwrap();
+    assert_eq!(app.sent().last().unwrap().0, "laptop is back online");
+}
+
+#[tokio::test]
+async fn test_admin_lists_and_stats() {
+    let app = app();
+    let dev = app.add_device("t").await;
+    let r = app.check(&dev, "https://pornhub.com/", "").await;
+    assert_eq!(r["verdict"], "block");
+
+    let devices = app.admin_get("/admin/devices").await;
+    assert!(!list(&devices).is_empty());
+    assert!(devices[0].get("key").is_none());
+    assert!(list(&devices)
+        .iter()
+        .filter(|d| d["name"] == "t")
+        .all(|d| d["last_seen"].as_f64().is_some_and(|t| t > 0.0)));
+    assert!(app.admin_get("/admin/banned").await.is_array());
+    let stats = app.admin_get("/admin/stats").await;
+    for key in ["period", "top_domains", "alert_channels"] {
+        assert!(stats.get(key).is_some(), "stats lacks {key}");
+    }
+    let events = app.admin_get("/admin/events?verdict=block").await;
+    assert!(!list(&events).is_empty());
+    assert!(events[0].get("device_name").is_some());
+}
+
+#[tokio::test]
+async fn test_test_alert_requires_channel() {
+    let app = app_with(|c| {
+        c.ntfy_url = String::new();
+        c.webhook_url = String::new();
+        c.smtp_host = String::new();
+    });
+    let (status, _) = app.admin_post("/admin/alerts/test", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn test_dashboard_served() {
+    let app = app();
+    let (status, text) = app.request(Method::GET, "/", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(text.contains("Shepherd"));
+}
+
+#[tokio::test]
+async fn test_allowed_visits_are_logged() {
+    let app = app();
+    let dev = app.add_device("t").await;
+    let page = json!({ "url": "https://example.org/", "title": "hi", "text": "hello" });
+    let r = app.device_post(&dev, "/api/check", page).await;
+    assert_eq!(r["verdict"], "allow");
+    let events = app.admin_get("/admin/events?verdict=allow").await;
+    assert!(list(&events).iter().any(|e| e["domain"] == "example.org"));
+}
+
+#[tokio::test]
+async fn test_days_filter() {
+    let app = app();
+    let dev = app.add_device("t").await;
+    app.check(&dev, "https://old.test/", "").await;
+    app.sql("UPDATE events SET ts = ts - 10 * 86400 WHERE domain = 'old.test'");
+    let recent = app.admin_get("/admin/events?days=7").await;
+    assert!(list(&recent).iter().all(|e| e["domain"] != "old.test"));
+    let all = app.admin_get("/admin/events").await;
+    assert!(list(&all).iter().any(|e| e["domain"] == "old.test"));
+    let stats = app.admin_get("/admin/stats?days=30").await;
+    assert!(stats["period"]["allow"].as_i64().unwrap() >= 1);
+}
+
+#[tokio::test]
+async fn test_known_bad_sites_are_banned_and_flagged() {
+    let app = app();
+    let dev = app.add_device("t").await;
+    let banned = app.device_get(&dev, "/api/banned").await;
+    assert!(contains(&banned["domains"], "pornhub.com"));
+    let r = app
+        .check(&dev, "https://www.some-new-porn-site.net/", "")
+        .await;
+    assert_eq!(r["verdict"], "block");
+}
+
+#[tokio::test]
+async fn test_feed_parse_and_check() {
+    let app = app_with(|c| c.feed_url = "http://x".into());
+    let dev = app.add_device("t").await;
+
+    let text = "# c\n127.0.0.1 localhost\n0.0.0.0 adult-feed-one.test\n0.0.0.0 www.adult-feed-two.test # x\nplain-three.test\n";
+    let expected: BTreeSet<String> = [
+        "adult-feed-one.test",
+        "adult-feed-two.test",
+        "plain-three.test",
+    ]
+    .map(String::from)
+    .into();
+    assert_eq!(feeds::parse(text), expected);
+
+    let mut domains: Vec<String> = (0..150).map(|i| format!("feed{i}.test")).collect();
+    domains.push("adult-feed-one.test".into());
+    *app.feed.lock().unwrap() = hosts_file(&domains);
+    let (_, status) = app.admin_post("/admin/feeds/adult/refresh", None).await;
+    assert_eq!(status["count"], 151);
+    let r = app
+        .check(&dev, "https://cdn.adult-feed-one.test/page", "")
+        .await;
+    assert_eq!(r["verdict"], "block");
+    assert_eq!(r["reasons"], json!(["on adult site list"]));
+
+    *app.feed.lock().unwrap() = "0.0.0.0 only-one.test".into();
+    let (status, _) = app.admin_post("/admin/feeds/adult/refresh", None).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let r = app.check(&dev, "https://adult-feed-one.test", "").await;
+    assert_eq!(r["verdict"], "block"); // old list kept
+}
+
+#[tokio::test]
+async fn test_adblock_list_version_allowlist_and_proceed() {
+    let app = app_with(|c| c.ads_feed_url = "http://x".into());
+    let dev = app.add_device("t").await;
+
+    let (status, _) = app.request(Method::GET, "/api/adblock", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let mut domains: Vec<String> = (0..150).map(|i| format!("ads{i}.test")).collect();
+    domains.push("tracker.test".into());
+    domains.push("cdn.keepme.test".into());
+    *app.feed.lock().unwrap() = hosts_file(&domains);
+    let (_, refreshed) = app.admin_post("/admin/feeds/ads/refresh", None).await;
+    assert_eq!(refreshed["count"], 152);
+
+    let first = app.device_get(&dev, "/api/adblock").await;
+    assert!(contains(&first["domains"], "tracker.test"));
+    assert!(contains(&first["domains"], "cdn.keepme.test"));
+    // unchanged -> no list sent
+    let version = first["version"].as_str().unwrap();
+    let since = format!("/api/adblock?since={version}");
+    assert!(app.device_get(&dev, &since).await["domains"].is_null());
+
+    // allowlisting a parent domain removes it (and subdomains) and bumps the version
+    app.admin_post(
+        "/admin/adblock/allow",
+        Some(json!({ "domain": "keepme.test" })),
+    )
+    .await;
+    let second = app.device_get(&dev, &since).await;
+    assert_ne!(second["version"], first["version"]);
+    assert!(!contains(&second["domains"], "cdn.keepme.test"));
+    assert!(contains(&second["domains"], "tracker.test"));
+
+    // ads domains don't hard-block on the server
+    let r = app.check(&dev, "https://tracker.test/", "").await;
+    assert_eq!(r["verdict"], "allow");
+
+    app.device_post(
+        &dev,
+        "/api/proceed",
+        json!({ "url": "https://tracker.test/x" }),
+    )
+    .await;
+    let events = app.admin_get("/admin/events?verdict=allow").await;
+    assert!(list(&events)
+        .iter()
+        .any(|e| e["reasons"] == "proceeded past ad/tracker/malware block"));
+}
+
+#[tokio::test]
+async fn test_content_scoring_signals() {
+    let app = app();
+    let dev = app.add_device("t").await;
+    let post = |url: &'static str, title: &'static str, text: String, rating: &'static str| {
+        let body = json!({ "url": url, "title": title, "text": text, "rating": rating });
+        app.device_post(&dev, "/api/check", body)
+    };
+
+    // Self-labeled adult page with almost no text is still blocked.
+    let r = post(
+        "https://unlisted-site.example/",
+        "Videos",
+        "Sign in Categories".into(),
+        "RTA-5042-1996-1400-1577-RTA",
+    )
+    .await;
+    assert_eq!(r["verdict"], "block");
+    assert!(r["reasons"][0].as_str().unwrap().contains("labeled adult"));
+
+    // A page saturated with explicit terms blocks; a news article mentioning a few only warns.
+    let saturated = "porn xxx hentai nsfw ".repeat(10);
+    let r = post("https://unlisted-two.example/", "x", saturated, "").await;
+    assert_eq!(r["verdict"], "block");
+    let news = "State passes porn age-check law. Critics say the xxx rules are vague and the porn industry will resist. ";
+    let r = post("https://news.example/a", "Law", news.into(), "").await;
+    assert!(r["verdict"] == "warn" || r["verdict"] == "allow");
+    let r = post(
+        "https://news.example/b",
+        "Recipes",
+        "pasta ".repeat(200),
+        "general",
+    )
+    .await;
+    assert_eq!(r["verdict"], "allow");
+}
+
+#[tokio::test]
+async fn test_repeat_checks_of_same_page_are_logged_once() {
+    let app = app();
+    let dev = app.add_device("t").await;
+    let url = "https://spa.example/feed";
+    let page = json!({ "url": url, "title": "feed", "text": "hello" });
+    // an SPA re-reports the same page as content loads
+    for _ in 0..3 {
+        app.device_post(&dev, "/api/check", page.clone()).await;
+    }
+    let count = || async {
+        let events = app.admin_get("/admin/events").await;
+        list(&events).iter().filter(|e| e["url"] == url).count()
+    };
+    assert_eq!(count().await, 1);
+    // A changed result for the same URL is still logged.
+    let changed =
+        json!({ "url": url, "title": "feed", "text": "porn porn xxx nsfw hentai nude erotic" });
+    app.device_post(&dev, "/api/check", changed).await;
+    assert_eq!(count().await, 2);
+}
+
+// ---- MCP ----
+
+const MCP_TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+fn mcp_app() -> App {
+    app_with(|c| c.mcp_token = MCP_TOKEN.into())
+}
+
+impl App {
+    async fn mcp_raw(
+        &self,
+        method: Method,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> (StatusCode, String) {
+        let mut req = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        let req = req.body(Body::from(body.to_string())).unwrap();
+        let res = self.router.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    /// An authorised JSON-RPC request.
+    async fn rpc(&self, method: &str, params: Value) -> Value {
+        let auth = format!("Bearer {MCP_TOKEN}");
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        let (status, text) = self
+            .mcp_raw(
+                Method::POST,
+                "/mcp",
+                &[("Authorization", &auth)],
+                &body.to_string(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// The data a successful tool call returned.
+    async fn tool(&self, name: &str, args: Value) -> Value {
+        let r = self
+            .rpc("tools/call", json!({ "name": name, "arguments": args }))
+            .await;
+        assert!(r["result"]["isError"].is_null(), "{r}");
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+}
+
+const PING: &str = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+
+#[tokio::test]
+async fn test_mcp_is_absent_without_a_token() {
+    let app = app();
+    for method in [Method::POST, Method::GET] {
+        for uri in ["/mcp", "/mcp/"] {
+            let auth = [("Authorization", "Bearer ")];
+            let (status, _) = app.mcp_raw(method.clone(), uri, &auth, PING).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_mcp_requires_the_bearer_token() {
+    let app = mcp_app();
+    let wrong = format!("Bearer {}x", MCP_TOKEN);
+    let basic = format!("Basic {MCP_TOKEN}");
+    let in_url = format!("/mcp?token={MCP_TOKEN}&access_token={MCP_TOKEN}");
+    let attempts: [(&str, Vec<(&str, &str)>); 7] = [
+        ("/mcp", vec![]),
+        ("/mcp", vec![("Authorization", wrong.as_str())]),
+        ("/mcp", vec![("Authorization", basic.as_str())]),
+        ("/mcp", vec![("Authorization", MCP_TOKEN)]),
+        ("/mcp", vec![("Authorization", "Bearer test-admin")]),
+        ("/mcp", vec![ADMIN]),
+        (in_url.as_str(), vec![]),
+    ];
+    for (uri, headers) in attempts {
+        let (status, _) = app.mcp_raw(Method::POST, uri, &headers, PING).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri} {headers:?}");
+    }
+    // The MCP token opens nothing else.
+    let header = Some(("X-Admin-Key", MCP_TOKEN));
+    let (status, _) = app
+        .request(Method::GET, "/admin/events", header, None)
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn test_mcp_transport() {
+    let app = mcp_app();
+    let auth = format!("Bearer {MCP_TOKEN}");
+    let auth = ("Authorization", auth.as_str());
+
+    let (status, _) = app.mcp_raw(Method::GET, "/mcp", &[auth], "").await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    let note = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+    let (status, text) = app.mcp_raw(Method::POST, "/mcp", &[auth], note).await;
+    assert_eq!((status, text.as_str()), (StatusCode::ACCEPTED, ""));
+
+    for (origin, expected) in [
+        ("https://claude.ai", StatusCode::OK),
+        ("https://evil.example", StatusCode::FORBIDDEN),
+        ("null", StatusCode::FORBIDDEN),
+    ] {
+        let headers = [auth, ("Origin", origin)];
+        let (status, _) = app.mcp_raw(Method::POST, "/mcp", &headers, PING).await;
+        assert_eq!(status, expected, "{origin}");
+    }
+    // A newer client's first attempt is refused so that it falls back to `initialize`.
+    let headers = [auth, ("MCP-Protocol-Version", "2026-07-28")];
+    let (status, _) = app.mcp_raw(Method::POST, "/mcp", &headers, PING).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, text) = app.mcp_raw(Method::POST, "/mcp", &[auth], "{oops").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(text.contains("-32700"));
+    let (status, _) = app.mcp_raw(Method::POST, "/mcp", &[auth], "[]").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    assert_eq!(app.rpc("ping", json!({})).await["result"], json!({}));
+    let r = app.rpc("resources/list", json!({})).await;
+    assert_eq!(r["error"]["code"], -32601);
+}
+
+#[tokio::test]
+async fn test_mcp_initialize_and_tools_list() {
+    let app = mcp_app();
+    for (asked, given) in [("2025-06-18", "2025-06-18"), ("1999-01-01", "2025-11-25")] {
+        let r = app
+            .rpc("initialize", json!({ "protocolVersion": asked }))
+            .await;
+        assert_eq!(r["result"]["protocolVersion"], given);
+        assert_eq!(r["result"]["serverInfo"]["name"], "shepherd");
+        assert!(r["result"]["capabilities"]["tools"].is_object());
+    }
+    let r = app.rpc("tools/list", json!({})).await;
+    let tools = list(&r["result"]["tools"]);
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["list_devices", "activity_summary", "list_events"]);
+    for t in tools {
+        assert!(t["description"].as_str().unwrap().contains("untrusted"));
+        assert_eq!(t["inputSchema"]["type"], "object");
+        assert_eq!(t["annotations"]["readOnlyHint"], true);
+    }
+}
+
+#[tokio::test]
+async fn test_mcp_tools_report_activity_without_keys() {
+    let app = mcp_app();
+    let kid = app.add_device("Kid Laptop").await;
+    let other = app.add_device("tablet").await;
+    app.check(&kid, "https://example.com/a", "").await;
+    app.check(&kid, "https://example.com/b", "").await;
+    app.check(&kid, "https://pornhub.com/", "").await;
+    app.check(&other, "https://other.test/", "").await;
+    app.check(&kid, "https://old.test/", "").await;
+    app.sql("UPDATE events SET ts = ts - 30 * 86400 WHERE domain = 'old.test'");
+    app.sql(&format!(
+        "UPDATE devices SET last_seen = last_seen - 3600 WHERE id = '{}'",
+        other.id
+    ));
+
+    let devices = app.tool("list_devices", json!({})).await;
+    assert_eq!(devices["devices"][0]["name"], "Kid Laptop");
+    assert_eq!(devices["devices"][0]["status"], "online");
+    assert_eq!(devices["devices"][1]["status"], "offline");
+    let seen = devices["devices"][0]["last_seen"].as_str().unwrap();
+    assert!(seen.len() == 20 && seen.ends_with('Z'), "{seen}");
+
+    let summary = app.tool("activity_summary", json!({ "days": 7 })).await;
+    assert_eq!(list(&summary["devices"]).len(), 2);
+    let laptop = &summary["devices"][0];
+    assert_eq!(
+        laptop["pages"],
+        json!({ "allowed": 2, "warned": 0, "blocked": 1 })
+    );
+    assert_eq!(
+        laptop["top_domains_visited"],
+        json!([{ "domain": "example.com", "count": 2 }])
+    );
+    assert_eq!(
+        laptop["top_flagged_domains"],
+        json!([{ "domain": "pornhub.com", "count": 1 }])
+    );
+    let one = app
+        .tool("activity_summary", json!({ "device": "TABLET" }))
+        .await;
+    assert_eq!(list(&one["devices"]).len(), 1);
+    assert_eq!(one["devices"][0]["device"], "tablet");
+
+    let all = app.tool("list_events", json!({})).await;
+    assert_eq!(list(&all["events"]).len(), 4); // the old one is outside 7 days
+    assert_eq!(all["more_available"], false);
+    let month = app.tool("list_events", json!({ "days": 60 })).await;
+    assert_eq!(list(&month["events"]).len(), 5);
+    let blocked = app
+        .tool(
+            "list_events",
+            json!({ "device": "kid laptop", "verdict": "block" }),
+        )
+        .await;
+    assert_eq!(list(&blocked["events"]).len(), 1);
+    let event = &blocked["events"][0];
+    assert_eq!(event["url"], "https://pornhub.com/");
+    assert_eq!(event["device"], "Kid Laptop");
+    assert!(!event["reasons"].as_str().unwrap().is_empty());
+    assert!(event["time"].as_str().unwrap().ends_with('Z'));
+    let capped = app.tool("list_events", json!({ "limit": 1 })).await;
+    assert_eq!(list(&capped["events"]).len(), 1);
+    assert_eq!(capped["more_available"], true);
+
+    for answer in [devices, summary, one, month, blocked] {
+        let text = answer.to_string();
+        assert!(!text.contains(&kid.key) && !text.contains(&other.key));
+    }
+
+    // Mistakes come back as tool errors the model can read.
+    for (name, args) in [
+        ("list_events", json!({ "device": "nobody" })),
+        ("list_events", json!({ "verdict": "bad" })),
+        ("list_events", json!({ "limit": 0 })),
+        ("activity_summary", json!({ "days": "week" })),
+    ] {
+        let r = app
+            .rpc("tools/call", json!({ "name": name, "arguments": args }))
+            .await;
+        assert_eq!(r["result"]["isError"], true, "{r}");
+    }
+    let r = app
+        .rpc("tools/call", json!({ "name": "delete_device" }))
+        .await;
+    assert_eq!(r["error"]["code"], -32602);
+}
+
+#[test]
+fn test_mcp_token_rules() {
+    let check = |token: &str, admin: &str| {
+        Config {
+            mcp_token: token.into(),
+            admin_key: admin.into(),
+            ..Config::default()
+        }
+        .check_mcp_token()
+    };
+    assert!(check("", "a").is_ok());
+    assert!(check(MCP_TOKEN, "a").is_ok());
+    assert!(check(&MCP_TOKEN[1..], "a").is_err());
+    assert!(check(MCP_TOKEN, MCP_TOKEN).is_err());
+}

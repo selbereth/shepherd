@@ -8,7 +8,5 @@ services:
       PGID: ${PGID:-1000}
       SHEPHERD_ADMIN_KEY: ${SHEPHERD_ADMIN_KEY:?set in .env}
       SHEPHERD_AUTO_BAN: ${SHEPHERD_AUTO_BAN:-false}
+      SHEPHERD_MCP_TOKEN: ${SHEPHERD_MCP_TOKEN:-}  # set to let Claude read activity at /mcp (see README)
     volumes: ["./data:/data"]
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8080/docs')"]
-      interval: 30s

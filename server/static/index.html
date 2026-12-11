@@ -39,6 +39,15 @@
   .scroll { overflow-x:auto; }
   .note { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:.8rem 1rem; margin-bottom:.8rem; }
   code { background:var(--bg); padding:.1rem .3rem; border-radius:4px; word-break:break-all; }
+  dialog { width:min(34rem, calc(100% - 2rem)); background:var(--card); color:var(--fg); border:1px solid var(--line); border-radius:10px; padding:1.2rem; }
+  dialog::backdrop { background:rgba(0,0,0,.55); }
+  dialog h2 { margin:0 0 .5rem; font-size:1.1rem; }
+  .copyrow { display:flex; align-items:center; gap:.5rem; margin:.3rem 0 .9rem; }
+  .copyrow code { flex:1; padding:.4rem .5rem; }
+  .copyrow button { min-width:5.5rem; }
+  .actions { display:flex; justify-content:flex-end; align-items:center; gap:.5rem; flex-wrap:wrap; margin-top:1rem; }
+  .actions span { flex:1; }
+  #toast { position:fixed; left:50%; bottom:1.5rem; transform:translateX(-50%); width:max-content; max-width:calc(100% - 2rem); background:var(--card); border:1px solid var(--ok); border-left-width:6px; border-radius:8px; padding:.7rem 1rem; box-shadow:0 4px 16px rgba(0,0,0,.25); }
 </style>
 </head>
 <body>
@@ -58,6 +67,8 @@
     <section id="view"></section>
   </main>
 </div>
+
+<div id="toast" role="status" hidden></div>
 
 <script>
 const $ = (id) => document.getElementById(id);
@@ -201,20 +212,99 @@ async function viewAds() {
   ];
 }
 
+let toastTimer;
+function toast(message) {
+  $("toast").textContent = message;
+  $("toast").hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { $("toast").hidden = true; }, 6000);
+}
+
+// navigator.clipboard only exists on https and localhost; a home server on plain http needs the fallback.
+async function copyText(text, parent) {
+  try { await navigator.clipboard.writeText(text); return true; } catch {}
+  const box = h("textarea", { readonly: "" });
+  box.value = text;
+  parent.append(box); // must be inside the open dialog, everything outside it is inert
+  box.select();
+  const ok = document.execCommand("copy");
+  box.remove();
+  return ok;
+}
+
+function copyRow(label, value) {
+  const button = h("button", { "aria-label": "Copy " + label.toLowerCase(), onclick: async () => {
+    button.textContent = (await copyText(value, row)) ? "Copied" : "Copy failed";
+    setTimeout(() => { button.textContent = "Copy"; }, 2000);
+  } }, "Copy");
+  const row = h("div", { class: "copyrow" }, h("code", {}, value), button);
+  return h("div", {}, h("div", {}, label), row);
+}
+
+// Blocks the dashboard until the new device checks in, or the user confirms they have copied the key.
+function showSetup(device) {
+  let timer, open = true;
+  const close = () => {
+    open = false;
+    clearTimeout(timer);
+    dialog.close();
+    dialog.remove();
+    render();
+  };
+  const actions = h("div", { class: "actions" });
+  // Replacing the buttons drops focus to <body>, so move it back inside the dialog.
+  const show = (...nodes) => {
+    actions.replaceChildren(...nodes);
+    actions.querySelector("button").focus();
+  };
+  const waiting = () => show(
+    h("span", { class: "muted" }, "Waiting for the device to report..."),
+    h("button", { class: "primary", onclick: confirmClose }, "Setup done"));
+  const confirmClose = () => show(
+    h("span", {}, h("b", {}, "Are you sure you have copied the device key? "), "The device has not reported yet, and the key is not shown again."),
+    h("button", { class: "primary", onclick: waiting }, "Go back"),
+    h("button", { class: "danger", onclick: close }, "Yes, close"));
+  const dialog = h("dialog", { "aria-labelledby": "setuptitle", closedby: "none" },
+    h("h2", { id: "setuptitle" }, `Set up ${device.name}`),
+    h("p", {}, "Paste both into the extension's options page, agree to the data notice and press Save. This window closes by itself when the device reports."),
+    copyRow("Server URL", location.origin),
+    copyRow("Device key", device.key),
+    actions);
+  // Escape must not skip the confirmation.
+  dialog.addEventListener("keydown", (e) => e.key === "Escape" && e.preventDefault());
+  dialog.addEventListener("cancel", (e) => e.preventDefault());
+  // Browsers can force a dialog shut despite the above; reopen unless close() asked for it.
+  dialog.addEventListener("close", () => open && dialog.showModal());
+  waiting();
+  document.body.append(dialog);
+  dialog.showModal();
+
+  const poll = async () => {
+    try {
+      const found = (await api("/admin/devices")).find((d) => d.id === device.id);
+      if (!open) return;
+      if (found?.last_seen) {
+        close();
+        toast(`${device.name} has reported in. Setup is complete.`);
+        return;
+      }
+    } catch (e) {
+      if (e.message === "unauthorized") return close();
+    }
+    if (open) timer = setTimeout(poll, 2000);
+  };
+  poll();
+}
+
 async function viewDevices(stats) {
   const rows = await api("/admin/devices");
-  const out = h("div");
   const name = h("input", { placeholder: "Device name, e.g. Maya's laptop" });
   const create = async () => {
     if (!name.value.trim()) return;
-    const d = await api("/admin/devices", { method: "POST", body: JSON.stringify({ name: name.value.trim() }) });
-    out.replaceChildren(h("div", { class: "note" },
-      h("b", {}, "Device created. Copy this key now, it is not shown again."),
-      h("p", {}, "Server URL: ", h("code", {}, location.origin)),
-      h("p", {}, "Device key: ", h("code", {}, d.key)),
-      h("p", { class: "muted" }, "Paste both into the extension's options page.")));
-    const fresh = await viewDevices.table();
-    document.getElementById("devtable").replaceWith(fresh);
+    const label = name.value.trim();
+    const d = await api("/admin/devices", { method: "POST", body: JSON.stringify({ name: label }) });
+    name.value = "";
+    showSetup({ ...d, name: label });
   };
   const test = h("button", { onclick: async (e) => {
     try { const r = await api("/admin/alerts/test", { method: "POST" }); e.target.textContent = "Sent to " + r.sent_to.join(", "); }
@@ -222,7 +312,7 @@ async function viewDevices(stats) {
   } }, "Send test alert");
   const mk = (rows) => {
     const limit = (stats?.offline_minutes || 15) * 60;
-    return h("div", { class: "scroll", id: "devtable" }, h("table", {},
+    return h("div", { class: "scroll" }, h("table", {},
       h("thead", {}, h("tr", {}, ...["Name", "Status", "Last seen", ""].map((t) => h("th", {}, t)))),
       h("tbody", {}, rows.length ? rows.map((d) => {
         const online = d.last_seen && Date.now() / 1000 - d.last_seen < limit;
@@ -234,10 +324,9 @@ async function viewDevices(stats) {
             if (confirm(`Remove ${d.name}? Its extension will stop working.`)) { await api("/admin/devices/" + d.id, { method: "DELETE" }); render(); } } }, "Remove")));
       }) : [h("tr", {}, h("td", { colspan: "4", class: "muted" }, "No devices yet."))])));
   };
-  viewDevices.table = async () => mk(await api("/admin/devices"));
   return [
     h("div", { class: "row" }, name, h("button", { class: "primary", onclick: create }, "Add device"), test),
-    out, mk(rows),
+    mk(rows),
   ];
 }
 

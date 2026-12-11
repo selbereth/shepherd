@@ -15,7 +15,7 @@ from .db import connect, init_db, now
 from .scoring import score_page, verdict_for
 
 log = logging.getLogger("shepherd")
-STATIC = Path(__file__).parent / "static"
+STATIC = Path(__file__).parent.parent / "static"
 
 
 async def _watch_devices() -> None:
