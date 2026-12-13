@@ -24,6 +24,8 @@ pub struct Config {
     pub block_score: i64,
     /// Ban the whole domain automatically when a page reaches `block_score`.
     pub auto_ban: bool,
+    /// How long a device-pairing window stays open.
+    pub pairing_seconds: u64,
     /// Seed the ban list with well-known adult/gambling domains.
     pub builtin_blocklist: bool,
     /// Published adult-site list; empty disables it.
@@ -57,6 +59,7 @@ impl Default for Config {
             warn_score: 5,
             block_score: 10,
             auto_ban: false,
+            pairing_seconds: 300,
             builtin_blocklist: true,
             feed_url: DEFAULT_FEED_URL.to_string(),
             feed_days: 7.0,
@@ -109,6 +112,7 @@ impl Config {
             warn_score: number("SHEPHERD_WARN_SCORE", d.warn_score)?,
             block_score: number("SHEPHERD_BLOCK_SCORE", d.block_score)?,
             auto_ban: flag("SHEPHERD_AUTO_BAN", d.auto_ban),
+            pairing_seconds: number("SHEPHERD_PAIRING_SECONDS", d.pairing_seconds)?,
             builtin_blocklist: flag("SHEPHERD_BUILTIN_BLOCKLIST", d.builtin_blocklist),
             feed_url: text("SHEPHERD_FEED_URL", d.feed_url),
             feed_days: number("SHEPHERD_FEED_DAYS", d.feed_days)?,

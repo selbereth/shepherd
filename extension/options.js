@@ -9,6 +9,9 @@ Promise.all([
   $("server").value = v.server || "";
   $("key").value = v.key || "";
   $("server").disabled = $("key").disabled = isManaged;
+  if (isManaged) {
+    $("pair").hidden = true;
+  }
   $("consent").checked = Boolean(local.consent);
 });
 
@@ -26,19 +29,88 @@ function parseServer(url) {
   return { plainHttp: u.protocol === "http:" && !local };
 }
 
-$("save").onclick = async () => {
-  const server = $("server").value.trim();
-  const consent = $("consent").checked;
+// Writes the settings and says what happened. Used by Save and by pairing.
+async function saveSettings(server, key, consent) {
   const parsed = parseServer(server);
   if (!parsed) {
     $("ok").textContent = "The server URL must be a full http:// or https:// address.";
-    return;
+    return false;
   }
-  const values = $("server").disabled ? { consent } : { server, key: $("key").value.trim(), consent };
+  const values = $("server").disabled ? { consent } : { server, key, consent };
   await chrome.storage.local.set(values);
   let msg = consent ? "Saved. Shepherd is on." : "Saved. Shepherd stays off until you agree.";
   if (parsed.plainHttp) {
     msg = "Warning: this address uses http://, so the data is sent unencrypted. https is recommended. " + msg;
   }
   $("ok").textContent = msg;
-};
+  return true;
+}
+
+$("save").onclick = () => saveSettings($("server").value.trim(), $("key").value.trim(), $("consent").checked);
+
+// Pairing: ask the server to let this device join, show a code for the admin to compare, then
+// collect the key once the admin accepts. No key is ever typed or copied.
+const PAIR_POLL_MS = 2000;
+const PAIR_MAX_MS = 5 * 60 * 1000;
+let pairing = false;
+
+async function pairJson(res) {
+  const body = await res.json().catch(() => ({}));
+  return { status: res.status, body };
+}
+
+async function connect(wait = (ms) => new Promise((r) => setTimeout(r, ms))) {
+  if (pairing) return;
+  const say = (t) => { $("pairmsg").textContent = t; };
+  const entered = $("pserver").value.trim();
+  const consent = $("consent").checked;
+  const parsed = parseServer(entered);
+  if (!parsed) return say("The server address must be a full http:// or https:// address.");
+  if (!consent) return say("Tick the box to agree to the data notice first.");
+  const server = new URL(entered).origin;
+  pairing = true;
+  $("connect").disabled = true;
+  try {
+    let r;
+    try {
+      r = await pairJson(await fetch(server + "/api/pair", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ label: "Shepherd extension" }),
+      }));
+    } catch {
+      return say("Could not reach the server. Check the address.");
+    }
+    if (r.status === 404) return say("The server is not waiting for a device. In the dashboard, press Add device first.");
+    if (r.status === 409) return say("Another device is already pairing. Try again in a few minutes.");
+    if (r.status !== 200 || !r.body.poll_token) return say("The server did not accept the request (" + r.status + ").");
+    say(`Check that the dashboard shows ${r.body.code}, then press Accept there.`);
+    const token = r.body.poll_token;
+    const end = Date.now() + PAIR_MAX_MS;
+    while (Date.now() < end) {
+      await wait(PAIR_POLL_MS);
+      let s;
+      try {
+        s = await pairJson(await fetch(server + "/api/pair/status", { headers: { "X-Pair-Token": token } }));
+      } catch {
+        continue; // a network blip: keep trying until the time is up
+      }
+      if (s.status === 200 && s.body.state === "accepted" && s.body.key) {
+        $("server").value = server;
+        $("key").value = s.body.key;
+        $("consent").checked = true;
+        if (await saveSettings(server, s.body.key, true)) say("Connected.");
+        return;
+      }
+      if (s.status === 200 && s.body.state === "rejected") return say("The request was rejected in the dashboard.");
+      if (s.status === 200 && s.body.state === "expired") return say("The pairing window closed. Press Add device again.");
+      if (s.status >= 400) return say("Pairing ended. Press Add device in the dashboard and try again.");
+    }
+    say("Timed out waiting for the dashboard. Try again.");
+  } finally {
+    pairing = false;
+    $("connect").disabled = false;
+  }
+}
+
+$("connect").onclick = () => connect();

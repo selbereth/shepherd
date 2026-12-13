@@ -23,7 +23,14 @@ server address starts with <b>http://</b>, the data is sent <b>unencrypted</b>; 
 <b>https://</b> is encrypted in transit.
 <a href="https://github.com/selbereth/shepherd/blob/main/PRIVACY.md" target="_blank">Privacy policy</a></p>
 <label><input type="checkbox" id="consent"> I have read this and agree to Shepherd collecting and sending this data.</label>
-<h2>Server</h2>
+<section id="pair">
+<h2>Connect to a server</h2>
+<p>The quickest way: in the Shepherd dashboard press <b>Add device</b>, then enter the server address here and press Connect.
+Nothing needs copying.</p>
+<label>Server address <input type="text" id="pserver" placeholder="https://shepherd.example.com"></label>
+<button id="connect">Connect</button> <span id="pairmsg" role="status"></span>
+</section>
+<h2>Or enter the server and key by hand</h2>
 <label>Server URL <input type="text" id="server" placeholder="https://shepherd.example.com"></label>
 <label>Device key <input type="password" id="key"></label>
 <button id="save">Save</button> <span id="ok"></span>

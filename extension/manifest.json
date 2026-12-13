@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Shepherd",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Parental web filter: sends pages to your family's own Shepherd server and blocks unsafe sites.",
   "icons": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png" },
   "action": {

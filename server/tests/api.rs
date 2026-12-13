@@ -69,6 +69,7 @@ fn app_with(configure: impl FnOnce(&mut Config)) -> App {
         alerts: Arc::new(Alerter::with_sender(cfg.clone(), sender)),
         cfg,
         fetch,
+        pairing: Arc::default(),
     };
     App {
         router: router(state.clone()),
@@ -902,4 +903,224 @@ fn test_mcp_token_rules() {
     assert!(check(MCP_TOKEN, "a").is_ok());
     assert!(check(&MCP_TOKEN[1..], "a").is_err());
     assert!(check(MCP_TOKEN, MCP_TOKEN).is_err());
+}
+
+// ---- pairing ----
+
+impl App {
+    async fn req(
+        &self,
+        method: Method,
+        uri: &str,
+        header: Option<(&str, &str)>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let (status, text) = self.request(method, uri, header, body).await;
+        (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
+    async fn open_pairing(&self, name: &str) -> Value {
+        let (status, v) = self
+            .admin_post("/admin/pairing", Some(json!({ "name": name })))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        v
+    }
+
+    async fn pair_request(&self, label: &str) -> (StatusCode, Value) {
+        self.req(
+            Method::POST,
+            "/api/pair",
+            None,
+            Some(json!({ "label": label })),
+        )
+        .await
+    }
+
+    async fn pair_status(&self, token: &str) -> (StatusCode, Value) {
+        self.req(
+            Method::GET,
+            "/api/pair/status",
+            Some(("X-Pair-Token", token)),
+            None,
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn pairing_happy_path_delivers_the_key_once() {
+    let app = app();
+    let w = app.open_pairing("Maya's laptop").await;
+    let code = w["code"].as_str().unwrap().to_string();
+    assert_eq!(code.len(), 6);
+    assert!(code.chars().all(|c| c.is_ascii_digit()));
+    assert_eq!(app.admin_get("/admin/pairing").await["state"], "waiting");
+
+    let (status, r) = app.pair_request("Chrome on Windows").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(r["code"], code);
+    let token = r["poll_token"].as_str().unwrap().to_string();
+    assert_eq!(token.len(), 64);
+
+    let seen = app.admin_get("/admin/pairing").await;
+    assert_eq!(seen["state"], "requested");
+    assert_eq!(seen["client_label"], "Chrome on Windows");
+    assert_eq!(app.pair_status(&token).await.1["state"], "requested");
+
+    let (status, acc) = app.admin_post("/admin/pairing/accept", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let id = acc["id"].as_str().unwrap().to_string();
+
+    // The admin side never sees the key.
+    let (_, admin_text) = app
+        .request(Method::GET, "/admin/pairing", Some(ADMIN), None)
+        .await;
+    assert!(!admin_text.contains("\"key\""));
+    assert_eq!(app.admin_get("/admin/pairing").await["device_id"], id);
+    let devices = app.admin_get("/admin/devices").await;
+    assert_eq!(list(&devices).len(), 1);
+    assert_eq!(devices[0]["name"], "Maya's laptop");
+    assert!(!devices.to_string().contains("\"key\""));
+
+    let (status, got) = app.pair_status(&token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(got["state"], "accepted");
+    let key = got["key"].as_str().unwrap().to_string();
+    let dev = Device { id, key };
+    assert_eq!(
+        app.check(&dev, "https://example.com/", "hello").await["verdict"],
+        "allow"
+    );
+
+    // Once only; the window is gone.
+    let (status, again) = app.pair_status(&token).await;
+    assert!(status == StatusCode::NOT_FOUND || status == StatusCode::GONE);
+    assert!(!again.to_string().contains(&dev.key));
+    assert_eq!(app.admin_get("/admin/pairing").await["state"], "none");
+}
+
+#[tokio::test]
+async fn pairing_rejects_wrong_token_second_request_and_no_window() {
+    let app = app();
+    assert_eq!(app.pair_request("x").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(app.pair_status("abc").await.0, StatusCode::NOT_FOUND);
+
+    app.open_pairing("kid").await;
+    let (status, _) = app
+        .admin_post("/admin/pairing", Some(json!({ "name": "other" })))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (_, r) = app.pair_request("first").await;
+    let token = r["poll_token"].as_str().unwrap().to_string();
+    assert_eq!(app.pair_request("second").await.0, StatusCode::CONFLICT);
+    assert_eq!(app.pair_status("wrong").await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(app.pair_status("").await.0, StatusCode::UNAUTHORIZED);
+
+    app.admin_post("/admin/pairing/accept", None).await;
+    // Still 409 after accept, and the wrong token gets no key.
+    assert_eq!(app.pair_request("third").await.0, StatusCode::CONFLICT);
+    let (status, body) = app.pair_status("wrong").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(body.get("key").is_none());
+    // The right token still works afterwards.
+    assert_eq!(app.pair_status(&token).await.1["state"], "accepted");
+}
+
+#[tokio::test]
+async fn pairing_accept_needs_a_request_and_reject_works() {
+    let app = app();
+    assert_eq!(
+        app.admin_post("/admin/pairing/accept", None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    app.open_pairing("kid").await;
+    assert_eq!(
+        app.admin_post("/admin/pairing/accept", None).await.0,
+        StatusCode::CONFLICT
+    );
+    let (_, r) = app.pair_request("stranger").await;
+    let token = r["poll_token"].as_str().unwrap().to_string();
+    let (status, _) = app.admin_post("/admin/pairing/reject", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(app.pair_status(&token).await.1["state"], "rejected");
+    assert_eq!(
+        app.admin_post("/admin/pairing/accept", None).await.0,
+        StatusCode::CONFLICT
+    );
+    assert!(list(&app.admin_get("/admin/devices").await).is_empty());
+    // Rejected is over: a new window can open.
+    app.open_pairing("kid").await;
+}
+
+#[tokio::test]
+async fn pairing_expires_and_discards_the_key() {
+    let app = app_with(|c| c.pairing_seconds = 1);
+    app.open_pairing("kid").await;
+    let (_, r) = app.pair_request("c").await;
+    let token = r["poll_token"].as_str().unwrap().to_string();
+    app.admin_post("/admin/pairing/accept", None).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let (status, body) = app.pair_status(&token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["state"], "expired");
+    assert!(body.get("key").is_none());
+    assert_eq!(app.admin_get("/admin/pairing").await["state"], "expired");
+    assert_eq!(app.pair_request("late").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        app.admin_post("/admin/pairing/accept", None).await.0,
+        StatusCode::CONFLICT
+    );
+    // An expired window can be replaced.
+    app.open_pairing("again").await;
+}
+
+#[tokio::test]
+async fn pairing_cancel_and_auth() {
+    let app = app();
+    for (m, uri) in [
+        (Method::POST, "/admin/pairing"),
+        (Method::GET, "/admin/pairing"),
+        (Method::DELETE, "/admin/pairing"),
+        (Method::POST, "/admin/pairing/accept"),
+        (Method::POST, "/admin/pairing/reject"),
+    ] {
+        let (status, _) = app
+            .req(m.clone(), uri, None, Some(json!({ "name": "x" })))
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{m} {uri}");
+        let (status, _) = app
+            .req(
+                m,
+                uri,
+                Some(("X-Admin-Key", "nope")),
+                Some(json!({ "name": "x" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    app.open_pairing("kid").await;
+    let (_, r) = app.pair_request("c").await;
+    let token = r["poll_token"].as_str().unwrap().to_string();
+    app.admin_delete("/admin/pairing").await;
+    assert_eq!(app.admin_get("/admin/pairing").await["state"], "none");
+    assert_eq!(app.pair_status(&token).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(app.pair_request("c").await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn pair_request_body_is_small_and_label_is_limited() {
+    let app = app();
+    app.open_pairing("kid").await;
+    let long = "x".repeat(61);
+    assert_eq!(
+        app.pair_request(&long).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let big = "y".repeat(5000);
+    assert_eq!(app.pair_request(&big).await.0, StatusCode::BAD_REQUEST);
+    // A body-less request is fine and the window is still waiting.
+    let (status, _) = app.req(Method::POST, "/api/pair", None, None).await;
+    assert_eq!(status, StatusCode::OK);
 }

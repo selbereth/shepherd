@@ -105,6 +105,20 @@ Configure one or more channels; unset ones are skipped.
 The offline alert catches a laptop that is off, off the network, or whose extension was disabled or removed.
 
 ## Register a device
+**Pairing (extension 0.3.2 and later), nothing to copy:**
+1. In the dashboard, open Devices, type a name and press **Add device**. It shows the server address and a 6-digit code.
+2. On the device, open the Shepherd extension's options, agree to the data notice, enter the server address and press **Connect**.
+3. The options page shows the same code. If it matches, press **Accept** in the dashboard. The extension stores its key itself and the dashboard closes when the device reports in.
+
+Security: the pairing window exists only while the dashboard dialog is open (at most 5 minutes, `SHEPHERD_PAIRING_SECONDS`) and
+is kept in memory only. It takes one request, so the first device to ask wins and any other gets a 409. Nothing happens
+without your Accept, so check the code: if it differs, someone else got in first, so press Reject. The key is handed to the device that asked,
+exactly once, and never appears in the dashboard or any admin response. Cancelling or closing the dialog closes the window.
+The admin endpoints are `POST/GET/DELETE /admin/pairing` and `POST /admin/pairing/accept|reject`; the device uses the unauthenticated
+`POST /api/pair` and `GET /api/pair/status` (header `X-Pair-Token`).
+
+**By hand (older extensions):** use "Set up by hand" in the Add device dialog, or
+
     curl -X POST localhost:8080/admin/devices -H "X-Admin-Key: $KEY" \
          -H 'Content-Type: application/json' -d '{"name":"kid-pc"}'
 Load `extension/` unpacked, open its options page, enter the server URL and the returned key, and agree to the

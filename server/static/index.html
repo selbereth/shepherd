@@ -49,6 +49,8 @@
   .copyrow button { min-width:5.5rem; }
   .actions { display:flex; justify-content:flex-end; align-items:center; gap:.5rem; flex-wrap:wrap; margin-top:1rem; }
   .actions span { flex:1; }
+  .bigcode { font-size:2.6rem; font-weight:700; letter-spacing:.35em; text-align:center; margin:.4rem 0; font-variant-numeric:tabular-nums; }
+  .linkbtn { background:none; border:0; color:var(--muted); text-decoration:underline; padding:0; cursor:pointer; font:inherit; }
   #toast { position:fixed; left:50%; bottom:1.5rem; transform:translateX(-50%); width:max-content; max-width:calc(100% - 2rem); background:var(--card); border:1px solid var(--ok); border-left-width:6px; border-radius:8px; padding:.7rem 1rem; box-shadow:0 4px 16px rgba(0,0,0,.25); }
 </style>
 </head>
@@ -324,15 +326,126 @@ function showSetup(device) {
   poll();
 }
 
+// Pairing: the admin opens a 5 minute window, the device asks to join once, the admin checks the code
+// matches and accepts, and the device collects its key itself. The key never reaches this page.
+function showPairing(name) {
+  let timer, tick, open = true, phase = "waiting", shown = "", expiresAt = 0, deviceId = "", confirming = false;
+  const finish = () => { open = false; clearTimeout(timer); clearInterval(tick); dialog.close(); dialog.remove(); render(); };
+  const cancel = async () => { try { await api("/admin/pairing", { method: "DELETE" }); } catch {} finish(); };
+  const left = h("b", {});
+  const body = h("div", {});
+  const actions = h("div", { class: "actions" });
+  const show = (...nodes) => { actions.replaceChildren(...nodes); actions.querySelector("button")?.focus(); };
+  const closeButtons = () => confirming
+    ? [h("span", {}, h("b", {}, "Stop setting up this device? "), "Its key is only handed over once, so you would have to start again."),
+       h("button", { class: "primary", onclick: () => { confirming = false; draw(); } }, "Go back"),
+       h("button", { class: "danger", onclick: cancel }, "Yes, cancel")]
+    : [h("span", { class: "muted" }, phase === "accepted" ? "Waiting for the device to report..." : ""),
+       h("button", { class: phase === "accepted" ? "primary" : "", onclick: () => { confirming = true; draw(); } },
+         phase === "accepted" ? "Setup done" : "Cancel")];
+  const draw = () => {
+    const kids = [];
+    if (phase === "waiting" || phase === "requested") {
+      kids.push(h("p", {}, "On the device, open the Shepherd extension's options, enter this server's address, agree to the data notice and press Connect."));
+      kids.push(copyRow("Server address", location.origin));
+      kids.push(h("div", { class: "muted" }, "Code"), h("div", { class: "bigcode", id: "paircode" }, shown.code));
+      kids.push(h("p", { class: "muted" }, "Open for ", left, ". It accepts one request, and only if you accept it."));
+    }
+    if (phase === "requested") {
+      kids.push(h("div", { class: "note" }, h("b", {}, shown.label || "A device"), ` wants to connect. Does it show ${shown.code}? If not, press Reject.`));
+    }
+    body.replaceChildren(...kids);
+    if (confirming) return show(...closeButtons());
+    if (phase === "requested") {
+      show(h("button", { class: "primary", onclick: accept }, "Accept"), h("button", { class: "danger", onclick: reject }, "Reject"));
+    } else if (phase === "waiting" || phase === "accepted") {
+      if (phase === "accepted") body.replaceChildren(h("p", {}, `Accepted. ${name} is collecting its key and will report in shortly.`));
+      show(...closeButtons());
+    }
+  };
+  const accept = async () => {
+    try { const r = await api("/admin/pairing/accept", { method: "POST" }); deviceId = r.id; phase = "accepted"; draw(); }
+    catch (e) { problem(e.message); }
+  };
+  const reject = async () => {
+    try { await api("/admin/pairing/reject", { method: "POST" }); problem("Rejected. Start again to pair another device."); }
+    catch (e) { problem(e.message); }
+  };
+  const problem = (msg) => {
+    open = false; clearTimeout(timer); clearInterval(tick);
+    body.replaceChildren(h("p", {}, msg));
+    // Reopening is allowed from here: the window is over.
+    show(h("button", { class: "primary", onclick: () => { dialog.close(); dialog.remove(); render(); } }, "Close"));
+  };
+  const dialog = h("dialog", { "aria-labelledby": "pairtitle", closedby: "none" },
+    h("h2", { id: "pairtitle" }, `Add ${name}`), body, actions);
+  dialog.addEventListener("keydown", (e) => e.key === "Escape" && e.preventDefault());
+  dialog.addEventListener("cancel", (e) => e.preventDefault());
+  dialog.addEventListener("close", () => open && dialog.showModal());
+  dialog.querySelector("h2").after(h("p", {}, h("button", { class: "linkbtn", onclick: async () => {
+    // The old way, for extensions without pairing: end the window and show the key to copy.
+    try {
+      await api("/admin/pairing", { method: "DELETE" });
+      const d = await api("/admin/devices", { method: "POST", body: JSON.stringify({ name }) });
+      open = false; clearTimeout(timer); clearInterval(tick); dialog.close(); dialog.remove();
+      showSetup({ ...d, name });
+    } catch (e) { if (e.message !== "unauthorized") problem(e.message); }
+  } }, "Set up by hand (older extension)")));
+  document.body.append(dialog);
+  dialog.showModal();
+
+  const poll = async () => {
+    try {
+      if (phase === "accepted") {
+        const found = (await api("/admin/devices")).find((d) => d.id === deviceId);
+        if (!open) return;
+        if (found?.last_seen) { finish(); toast(`${name} has reported in. Setup is complete.`); return; }
+        const p = await api("/admin/pairing");
+        if (!open) return;
+        if (p.state === "expired") {
+          await api("/admin/devices/" + deviceId, { method: "DELETE" });
+          return problem("The device did not collect its key in time, so it was removed. Start again.");
+        }
+      } else {
+        const p = await api("/admin/pairing");
+        if (!open) return;
+        if (p.state === "waiting" || p.state === "requested") {
+          expiresAt = p.expires_at;
+          if (p.state !== phase || p.client_label !== shown.label || p.code !== shown.code) {
+            phase = p.state; shown = { code: p.code, label: p.client_label };
+            if (!confirming) draw();
+          }
+        } else if (p.state === "expired") return problem("The window closed. Start again to pair a device.");
+        else return problem("Pairing ended. Start again to pair a device.");
+      }
+    } catch (e) { if (e.message === "unauthorized") return finish(); }
+    if (open) timer = setTimeout(poll, 2000);
+  };
+  const countdown = () => {
+    const s = Math.max(0, Math.round(expiresAt - Date.now() / 1000));
+    left.textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+  };
+  tick = setInterval(countdown, 1000);
+  shown = { code: "......" };
+  draw();
+  poll().then(countdown);
+}
+
 async function viewDevices(stats) {
   const rows = await api("/admin/devices");
   const name = h("input", { placeholder: "Device name, e.g. Maya's laptop" });
   const create = async () => {
     if (!name.value.trim()) return;
     const label = name.value.trim();
-    const d = await api("/admin/devices", { method: "POST", body: JSON.stringify({ name: label }) });
+    try { await api("/admin/pairing", { method: "POST", body: JSON.stringify({ name: label }) }); }
+    catch (e) {
+      if (e.message !== "a pairing window is already open") throw e;
+      // A window left open (another tab): close it and start over.
+      await api("/admin/pairing", { method: "DELETE" });
+      await api("/admin/pairing", { method: "POST", body: JSON.stringify({ name: label }) });
+    }
     name.value = "";
-    showSetup({ ...d, name: label });
+    showPairing(label);
   };
   const test = h("button", { onclick: async (e) => {
     try { const r = await api("/admin/alerts/test", { method: "POST" }); e.target.textContent = "Sent to " + r.sent_to.join(", "); }

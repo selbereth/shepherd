@@ -5,13 +5,15 @@
 //! the `Allow` header and the trailing-slash redirect come out the same as before.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use base64::Engine as _;
+use rand::Rng;
 use rusqlite::types::ValueRef;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Map, Value};
@@ -28,12 +30,16 @@ use crate::{mcp, scoring, urlhost};
 const DASHBOARD: &str = include_str!("../static/index.html");
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_RATING_CHARS: usize = 200;
+const MAX_PAIR_BODY_BYTES: usize = 1024;
+const MAX_PAIR_LABEL_CHARS: usize = 60;
 
 #[derive(Clone)]
 pub struct AppState {
     pub cfg: Arc<Config>,
     pub alerts: Arc<Alerter>,
     pub fetch: Fetcher,
+    /// The one open pairing window, if any. In memory only: a restart closes it.
+    pub pairing: Arc<Mutex<Option<Pairing>>>,
 }
 
 impl AppState {
@@ -43,6 +49,7 @@ impl AppState {
         AppState {
             alerts: Arc::new(Alerter::new(cfg.clone())),
             fetch: Arc::new(feeds::download),
+            pairing: Arc::default(),
             cfg,
         }
     }
@@ -136,6 +143,11 @@ enum Route {
     Stats,
     Settings,
     TestAlert,
+    Pair,
+    PairStatus,
+    AdminPairing,
+    PairAccept,
+    PairReject,
 }
 
 impl Route {
@@ -148,6 +160,11 @@ impl Route {
             ["api", "banned"] => Route::Banned,
             ["api", "adblock"] => Route::Adblock,
             ["api", "proceed"] => Route::Proceed,
+            ["api", "pair"] => Route::Pair,
+            ["api", "pair", "status"] => Route::PairStatus,
+            ["admin", "pairing"] => Route::AdminPairing,
+            ["admin", "pairing", "accept"] => Route::PairAccept,
+            ["admin", "pairing", "reject"] => Route::PairReject,
             ["admin", "devices"] => Route::Devices,
             ["admin", "devices", id] if !id.is_empty() => Route::Device(id.to_string()),
             ["admin", "feeds"] => Route::Feeds,
@@ -172,6 +189,9 @@ impl Route {
                 method == Method::GET || method == Method::POST
             }
             Route::Settings => method == Method::GET || method == Method::PUT,
+            Route::AdminPairing => {
+                method == Method::GET || method == Method::POST || method == Method::DELETE
+            }
             _ => method.as_str() == self.allow(),
         }
     }
@@ -180,8 +200,9 @@ impl Route {
     /// the one it registered first.
     fn allow(&self) -> &'static str {
         match self {
-            Route::Check | Route::Proceed | Route::Devices => "POST",
+            Route::Check | Route::Proceed | Route::Devices | Route::Pair => "POST",
             Route::FeedRefresh(_) | Route::TestAlert => "POST",
+            Route::PairAccept | Route::PairReject => "POST",
             Route::Device(_) | Route::AdsAllowItem(_) | Route::BanItem(_) => "DELETE",
             _ => "GET",
         }
@@ -191,7 +212,13 @@ impl Route {
         (method == Method::POST
             && matches!(
                 self,
-                Route::Check | Route::Proceed | Route::Devices | Route::AdsAllow | Route::BanList
+                Route::Check
+                    | Route::Proceed
+                    | Route::Devices
+                    | Route::AdsAllow
+                    | Route::BanList
+                    | Route::Pair
+                    | Route::AdminPairing
             ))
             || (method == Method::PUT && matches!(self, Route::Settings))
     }
@@ -276,7 +303,12 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     // An unreadable body is reported before the key is checked.
     let body = if route.takes_body(&parts.method) {
-        match read_body(&parts.headers, body).await {
+        let limit = if matches!(route, Route::Pair) {
+            MAX_PAIR_BODY_BYTES
+        } else {
+            MAX_BODY_BYTES
+        };
+        match read_body(&parts.headers, body, limit).await {
             Ok(b) => b,
             Err(e) => return e.into_response(),
         }
@@ -313,6 +345,10 @@ fn handle(
             .into_response()),
         Route::Health => ok(),
 
+        // Open to anyone, but only while the admin has a pairing window waiting.
+        Route::Pair => pair_request(st, body),
+        Route::PairStatus => pair_status(st, headers),
+
         Route::Check => {
             let dev = device(st, headers)?;
             check(st, &dev, body)
@@ -335,6 +371,11 @@ fn handle(
             admin(st, headers)?;
             match route {
                 Route::Devices if post => add_device(st, body),
+                Route::AdminPairing if post => pairing_open(st, body),
+                Route::AdminPairing if method == Method::DELETE => pairing_cancel(st),
+                Route::AdminPairing => pairing_get(st),
+                Route::PairAccept => pairing_accept(st),
+                Route::PairReject => pairing_reject(st),
                 Route::Devices => list_devices(st),
                 Route::Device(id) => delete_device(st, &id),
                 Route::Feeds => feed_status(st),
@@ -377,15 +418,17 @@ fn is_json_content_type(headers: &HeaderMap) -> bool {
             .is_some_and(|sub| sub == "json" || sub.ends_with("+json"))
 }
 
-async fn read_body(headers: &HeaderMap, body: axum::body::Body) -> Result<Body, ApiError> {
-    let bytes = axum::body::to_bytes(body, MAX_BODY_BYTES)
-        .await
-        .map_err(|_| {
-            detail(
-                StatusCode::BAD_REQUEST,
-                "There was an error parsing the body",
-            )
-        })?;
+async fn read_body(
+    headers: &HeaderMap,
+    body: axum::body::Body,
+    limit: usize,
+) -> Result<Body, ApiError> {
+    let bytes = axum::body::to_bytes(body, limit).await.map_err(|_| {
+        detail(
+            StatusCode::BAD_REQUEST,
+            "There was an error parsing the body",
+        )
+    })?;
     if bytes.is_empty() {
         return Ok(Body::Missing);
     }
@@ -759,6 +802,11 @@ fn add_device(st: &AppState, body: Body) -> Reply {
     let name = f.string("name", None, None);
     let kind = f.string("kind", Some("browser"), None);
     f.finish()?;
+    let (id, key) = create_device(st, &name, &kind)?;
+    reply(json!({ "id": id, "key": key }))
+}
+
+fn create_device(st: &AppState, name: &str, kind: &str) -> Result<(String, String), ApiError> {
     let id: String = rand::random::<[u8; 4]>()
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -769,7 +817,233 @@ fn add_device(st: &AppState, body: Body) -> Reply {
         "INSERT INTO devices (id, name, kind, key, created_at) VALUES (?,?,?,?,?)",
         params![id, name, kind, key, now()],
     )?;
-    reply(json!({ "id": id, "key": key }))
+    Ok((id, key))
+}
+
+// ---- pairing ----
+// The admin opens a short window, the new device asks to join once, the admin accepts, and the
+// device collects its key once. All in memory: nothing here is stored, and a restart closes it.
+
+enum PairState {
+    Waiting,
+    Requested {
+        label: String,
+        token: String,
+    },
+    Accepted {
+        token: String,
+        device_id: String,
+        /// Taken (and so gone) by the first status poll after accepting.
+        key: Option<String>,
+    },
+    Rejected {
+        token: String,
+    },
+    Expired {
+        token: Option<String>,
+    },
+}
+
+pub struct Pairing {
+    name: String,
+    code: String,
+    deadline: Instant,
+    expires_at: i64,
+    state: PairState,
+}
+
+impl Pairing {
+    /// Close the window once its time is up, dropping any key that was never collected.
+    fn tick(&mut self) {
+        if Instant::now() < self.deadline {
+            return;
+        }
+        let token = match std::mem::replace(&mut self.state, PairState::Waiting) {
+            PairState::Requested { token, .. }
+            | PairState::Accepted { token, .. }
+            | PairState::Rejected { token } => Some(token),
+            PairState::Expired { token } => token,
+            PairState::Waiting => None,
+        };
+        self.state = PairState::Expired { token };
+    }
+
+    fn live(&self) -> bool {
+        matches!(
+            self.state,
+            PairState::Waiting | PairState::Requested { .. } | PairState::Accepted { .. }
+        )
+    }
+}
+
+fn pairing_lock(st: &AppState) -> std::sync::MutexGuard<'_, Option<Pairing>> {
+    let mut guard = st.pairing.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(p) = guard.as_mut() {
+        p.tick();
+    }
+    guard
+}
+
+fn random_hex() -> String {
+    rand::random::<[u8; 32]>()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn pairing_json(p: Option<&Pairing>) -> Value {
+    let Some(p) = p else {
+        return json!({ "state": "none" });
+    };
+    let mut out = json!({ "code": p.code, "name": p.name, "expires_at": p.expires_at });
+    let (state, extra) = match &p.state {
+        PairState::Waiting => ("waiting", None),
+        PairState::Requested { label, .. } => ("requested", Some(("client_label", label.clone()))),
+        PairState::Accepted { device_id, .. } => {
+            ("accepted", Some(("device_id", device_id.clone())))
+        }
+        PairState::Rejected { .. } => ("rejected", None),
+        PairState::Expired { .. } => ("expired", None),
+    };
+    out["state"] = json!(state);
+    if let Some((k, v)) = extra {
+        out[k] = json!(v);
+    }
+    out
+}
+
+fn pairing_open(st: &AppState, body: Body) -> Reply {
+    let mut f = Fields::new(body)?;
+    let name = f.string("name", None, None);
+    f.finish()?;
+    let mut slot = pairing_lock(st);
+    if slot.as_ref().is_some_and(Pairing::live) {
+        return Err(detail(
+            StatusCode::CONFLICT,
+            "a pairing window is already open",
+        ));
+    }
+    let seconds = st.cfg.pairing_seconds;
+    let p = Pairing {
+        name,
+        code: format!("{:06}", rand::thread_rng().gen_range(0..1_000_000)),
+        deadline: Instant::now() + Duration::from_secs(seconds),
+        expires_at: now() as i64 + seconds as i64,
+        state: PairState::Waiting,
+    };
+    let out = json!({ "code": p.code, "expires_at": p.expires_at, "name": p.name });
+    *slot = Some(p);
+    reply(out)
+}
+
+fn pairing_get(st: &AppState) -> Reply {
+    reply(pairing_json(pairing_lock(st).as_ref()))
+}
+
+fn pairing_cancel(st: &AppState) -> Reply {
+    *st.pairing.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    ok()
+}
+
+fn pairing_accept(st: &AppState) -> Reply {
+    let mut slot = pairing_lock(st);
+    let Some(p) = slot.as_mut() else {
+        return Err(detail(StatusCode::NOT_FOUND, "no pairing window"));
+    };
+    let PairState::Requested { token, .. } = &p.state else {
+        return Err(detail(
+            StatusCode::CONFLICT,
+            "no device is waiting to be accepted",
+        ));
+    };
+    let token = token.clone();
+    let (device_id, key) = create_device(st, &p.name, "browser")?;
+    p.state = PairState::Accepted {
+        token,
+        device_id: device_id.clone(),
+        key: Some(key),
+    };
+    reply(json!({ "ok": true, "id": device_id }))
+}
+
+fn pairing_reject(st: &AppState) -> Reply {
+    let mut slot = pairing_lock(st);
+    let Some(p) = slot.as_mut() else {
+        return Err(detail(StatusCode::NOT_FOUND, "no pairing window"));
+    };
+    let PairState::Requested { token, .. } = &p.state else {
+        return Err(detail(
+            StatusCode::CONFLICT,
+            "no device is waiting to be accepted",
+        ));
+    };
+    p.state = PairState::Rejected {
+        token: token.clone(),
+    };
+    ok()
+}
+
+/// A device asks to join. No key needed; the first request in an open window wins.
+fn pair_request(st: &AppState, body: Body) -> Reply {
+    let label = match body {
+        Body::Missing => String::new(),
+        body => {
+            let mut f = Fields::new(body)?;
+            let label = f.string("label", Some(""), Some(MAX_PAIR_LABEL_CHARS));
+            f.finish()?;
+            label
+        }
+    };
+    let label: String = label.chars().filter(|c| !c.is_control()).collect();
+    let mut slot = pairing_lock(st);
+    let Some(p) = slot.as_mut().filter(|p| p.live()) else {
+        return Err(detail(StatusCode::NOT_FOUND, "no pairing window is open"));
+    };
+    if !matches!(p.state, PairState::Waiting) {
+        return Err(detail(
+            StatusCode::CONFLICT,
+            "another device is already pairing",
+        ));
+    }
+    let token = random_hex();
+    p.state = PairState::Requested {
+        label,
+        token: token.clone(),
+    };
+    reply(json!({ "poll_token": token, "code": p.code }))
+}
+
+/// The device polls with its token. The key leaves the server exactly once.
+fn pair_status(st: &AppState, headers: &HeaderMap) -> Reply {
+    let given = header_bytes(headers, "x-pair-token");
+    let mut slot = pairing_lock(st);
+    let Some(p) = slot.as_mut() else {
+        return Err(detail(StatusCode::NOT_FOUND, "no pairing window"));
+    };
+    let token = match &p.state {
+        PairState::Waiting => None,
+        PairState::Requested { token, .. }
+        | PairState::Accepted { token, .. }
+        | PairState::Rejected { token } => Some(token.as_str()),
+        PairState::Expired { token } => token.as_deref(),
+    };
+    let matches = token.is_some_and(|t| bool::from(given.ct_eq(t.as_bytes())));
+    if !matches {
+        return Err(detail(StatusCode::UNAUTHORIZED, "bad pair token"));
+    }
+    match &mut p.state {
+        PairState::Accepted { key, .. } => {
+            let Some(key) = key.take() else {
+                *slot = None;
+                return Err(detail(StatusCode::GONE, "key already collected"));
+            };
+            *slot = None;
+            reply(json!({ "state": "accepted", "key": key }))
+        }
+        PairState::Rejected { .. } => reply(json!({ "state": "rejected" })),
+        PairState::Expired { .. } => reply(json!({ "state": "expired" })),
+        _ => reply(json!({ "state": "requested" })),
+    }
 }
 
 fn list_devices(st: &AppState) -> Reply {
