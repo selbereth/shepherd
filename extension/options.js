@@ -1,18 +1,20 @@
 const $ = (id) => document.getElementById(id);
 
+$("cname").placeholder = guessComputerName();
 Promise.all([
-  chrome.storage.local.get(["server", "key", "consent"]),
-  chrome.storage.managed.get(["server", "key"]).catch(() => ({})),
-]).then(([local, managed]) => {
-  const isManaged = Boolean(managed.server && managed.key);
-  const v = isManaged ? managed : local;
-  $("server").value = v.server || "";
-  $("key").value = v.key || "";
+  chrome.storage.local.get(["consent"]),
+  readConnection(),
+  computerName(),
+]).then(([local, conn, cname]) => {
+  const isManaged = conn.source === "managed";
+  $("server").value = conn.server || "";
+  $("key").value = conn.key || "";
   $("server").disabled = $("key").disabled = isManaged;
   if (isManaged) {
     $("pair").hidden = true;
   }
   $("consent").checked = Boolean(local.consent);
+  $("cname").value = cname;
 });
 
 // The server is chosen by whoever sets up the extension, so any valid http:// or https:// address is accepted.
@@ -36,9 +38,11 @@ async function saveSettings(server, key, consent) {
     $("ok").textContent = "The server URL must be a full http:// or https:// address.";
     return false;
   }
-  const values = $("server").disabled ? { consent } : { server, key, consent };
-  await chrome.storage.local.set(values);
+  await chrome.storage.local.set({ consent, computerName: $("cname").value.trim().slice(0, MAX_COMPUTER_NAME) });
+  let synced = true;
+  if (!$("server").disabled) synced = await writeConnection(server, key);
   let msg = consent ? "Saved. Shepherd is on." : "Saved. Shepherd stays off until you agree.";
+  if (!synced) msg += " (Chrome sync is not available, so this is saved on this computer only.)";
   if (parsed.plainHttp) {
     msg = "Warning: this address uses http://, so the data is sent unencrypted. https is recommended. " + msg;
   }
@@ -76,7 +80,7 @@ async function connect(wait = (ms) => new Promise((r) => setTimeout(r, ms))) {
       r = await pairJson(await fetch(server + "/api/pair", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ label: "Shepherd extension" }),
+        body: JSON.stringify({ label: $("cname").value.trim().slice(0, MAX_COMPUTER_NAME) || "Shepherd extension" }),
       }));
     } catch {
       return say("Could not reach the server. Check the address.");

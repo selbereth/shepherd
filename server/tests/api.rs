@@ -793,7 +793,15 @@ async fn test_mcp_initialize_and_tools_list() {
     let r = app.rpc("tools/list", json!({})).await;
     let tools = list(&r["result"]["tools"]);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["list_devices", "activity_summary", "list_events"]);
+    assert_eq!(
+        names,
+        [
+            "list_devices",
+            "list_computers",
+            "activity_summary",
+            "list_events"
+        ]
+    );
     for t in tools {
         assert!(t["description"].as_str().unwrap().contains("untrusted"));
         assert_eq!(t["inputSchema"]["type"], "object");
@@ -1123,4 +1131,305 @@ async fn pair_request_body_is_small_and_label_is_limited() {
     // A body-less request is fine and the window is still waiting.
     let (status, _) = app.req(Method::POST, "/api/pair", None, None).await;
     assert_eq!(status, StatusCode::OK);
+}
+
+// ---- computers ----
+
+impl App {
+    /// A check-in from a computer, with the headers the extension sends.
+    async fn check_from(&self, dev: &Device, install: &str, name: Option<&str>, url: &str) {
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/check")
+            .header("Content-Type", "application/json")
+            .header("X-Device-Key", dev.key.as_str())
+            .header("X-Shepherd-Install", install);
+        if let Some(name) = name {
+            req = req.header("X-Shepherd-Computer", name);
+        }
+        let body = Body::from(json!({ "url": url, "text": "" }).to_string());
+        let res = self
+            .router
+            .clone()
+            .oneshot(req.body(body).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    async fn computers(&self, dev: &Device) -> Value {
+        self.admin_get(&format!("/admin/devices/{}/computers", dev.id))
+            .await
+    }
+}
+
+#[tokio::test]
+async fn computers_are_created_from_the_headers_and_names_override() {
+    let app = app();
+    let dev = app.add_device("Maya").await;
+    app.check(&dev, "https://example.com/none", "").await; // no headers: no computer
+    assert!(list(&app.computers(&dev).await).is_empty());
+
+    app.check_from(
+        &dev,
+        "aaa-111",
+        Some("Chrome%20on%20Mac"),
+        "https://a.test/",
+    )
+    .await;
+    app.check_from(&dev, "bbb-222", None, "https://b.test/")
+        .await;
+    app.check_from(
+        &dev,
+        "aaa-111",
+        Some("Chrome%20on%20Mac"),
+        "https://a.test/2",
+    )
+    .await;
+    let cs = app.computers(&dev).await;
+    assert_eq!(list(&cs).len(), 2);
+    assert_eq!(cs[0]["computer"], "Chrome on Mac");
+    assert_eq!(cs[0]["name"], Value::Null);
+    assert_eq!(cs[1]["computer"], "Unnamed computer");
+    let id = cs[0]["id"].as_i64().unwrap();
+
+    // The parent's name wins over the one the browser reports, even when it reports again.
+    let (status, body) = app
+        .request(
+            Method::PATCH,
+            &format!("/admin/computers/{id}"),
+            Some(ADMIN),
+            Some(json!({ "name": "Maya's desk" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    app.check_from(&dev, "aaa-111", Some("Other%20Name"), "https://a.test/3")
+        .await;
+    let cs = app.computers(&dev).await;
+    assert_eq!(cs[0]["computer"], "Maya's desk");
+    assert_eq!(cs[0]["client_name"], "Other Name");
+
+    // Events carry the computer, in the admin API and over MCP.
+    let events = app.admin_get("/admin/events").await;
+    let named: Vec<&str> = list(&events)
+        .iter()
+        .filter(|e| e["domain"] == "a.test")
+        .map(|e| e["computer"].as_str().unwrap())
+        .collect();
+    assert_eq!(named, ["Maya's desk"; 3]);
+    let none = list(&events)
+        .iter()
+        .find(|e| e["domain"] == "example.com")
+        .unwrap();
+    assert_eq!(none["computer"], Value::Null);
+
+    // Clearing the name falls back to the client's.
+    let (_, body) = app
+        .request(
+            Method::PATCH,
+            &format!("/admin/computers/{id}"),
+            Some(ADMIN),
+            Some(json!({ "name": null })),
+        )
+        .await;
+    assert!(body.contains("Other Name"));
+
+    // Bad names are rejected.
+    for bad in [
+        json!({ "name": "x".repeat(61) }),
+        json!({ "name": 5 }),
+        json!({}),
+    ] {
+        let (status, _) = app
+            .request(
+                Method::PATCH,
+                &format!("/admin/computers/{id}"),
+                Some(ADMIN),
+                Some(bad),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let (status, _) = app
+        .request(
+            Method::PATCH,
+            "/admin/computers/99999",
+            Some(ADMIN),
+            Some(json!({ "name": "x" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Deleting keeps the events, without a computer.
+    let before = list(&app.admin_get("/admin/events").await).len();
+    app.admin_delete(&format!("/admin/computers/{id}")).await;
+    assert_eq!(list(&app.computers(&dev).await).len(), 1);
+    let events = app.admin_get("/admin/events").await;
+    assert_eq!(list(&events).len(), before);
+    assert!(list(&events)
+        .iter()
+        .filter(|e| e["domain"] == "a.test")
+        .all(|e| e["computer"].is_null() && e["computer_id"].is_null()));
+}
+
+#[tokio::test]
+async fn invalid_install_ids_are_ignored_and_names_are_cleaned() {
+    let app = app();
+    let dev = app.add_device("Maya").await;
+    let long = "a".repeat(65);
+    for bad in ["has space", "semi;colon", "", long.as_str(), "caf\u{e9}"] {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/check")
+            .header("Content-Type", "application/json")
+            .header("X-Device-Key", dev.key.as_str());
+        let req = match bad.is_ascii() {
+            true => req.header("X-Shepherd-Install", bad),
+            false => req.header("X-Shepherd-Install", bad.as_bytes()),
+        };
+        let body = Body::from(json!({ "url": "https://x.test/" }).to_string());
+        app.router
+            .clone()
+            .oneshot(req.body(body).unwrap())
+            .await
+            .unwrap();
+    }
+    assert!(list(&app.computers(&dev).await).is_empty());
+
+    let ok64 = "b".repeat(64);
+    app.check_from(&dev, &ok64, Some(&"n".repeat(200)), "https://y.test/")
+        .await;
+    let cs = app.computers(&dev).await;
+    assert_eq!(cs[0]["client_name"].as_str().unwrap().len(), 60);
+    // The same install id under another device is another computer.
+    let other = app.add_device("Tablet").await;
+    app.check_from(&other, &ok64, None, "https://y.test/").await;
+    assert_eq!(list(&app.computers(&other).await).len(), 1);
+    assert_eq!(list(&app.computers(&dev).await).len(), 1);
+}
+
+#[tokio::test]
+async fn computers_need_the_admin_key_and_never_show_keys() {
+    let app = app();
+    let dev = app.add_device("Maya").await;
+    app.check_from(&dev, "aaa", Some("Mac"), "https://a.test/")
+        .await;
+    for (method, uri) in [
+        (Method::GET, format!("/admin/devices/{}/computers", dev.id)),
+        (Method::PATCH, "/admin/computers/1".to_string()),
+        (Method::DELETE, "/admin/computers/1".to_string()),
+    ] {
+        let body = Some(json!({ "name": "x" }));
+        let (status, _) = app.request(method.clone(), &uri, None, body.clone()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let device_key = Some(("X-Device-Key", dev.key.as_str()));
+        let (status, _) = app.request(method, &uri, device_key, body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let (status, _) = app
+        .request(
+            Method::GET,
+            "/admin/devices/nope/computers",
+            Some(ADMIN),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = app
+        .request(Method::POST, "/admin/computers/1", Some(ADMIN), None)
+        .await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    let text = app.computers(&dev).await.to_string();
+    assert!(!text.contains(&dev.key) && !text.contains("\"key\""));
+    assert!(!app
+        .admin_get("/admin/events")
+        .await
+        .to_string()
+        .contains(&dev.key));
+}
+
+#[tokio::test]
+async fn removing_a_device_removes_its_computers() {
+    let app = app();
+    let dev = app.add_device("Maya").await;
+    app.check_from(&dev, "aaa", Some("Mac"), "https://a.test/")
+        .await;
+    app.admin_delete(&format!("/admin/devices/{}", dev.id))
+        .await;
+    let n: i64 = db::open(&app.state.cfg)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM computers", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
+#[tokio::test]
+async fn mcp_lists_computers_and_shows_them_on_events() {
+    let app = mcp_app();
+    let dev = app.add_device("Maya").await;
+    app.check_from(&dev, "aaa", Some("Chrome%20on%20Mac"), "https://a.test/")
+        .await;
+    app.check_from(&dev, "bbb", Some("Home%20PC"), "https://b.test/")
+        .await;
+    app.sql("UPDATE computers SET name = 'Desk' WHERE install_id = 'bbb'");
+
+    let r = app.tool("list_computers", json!({})).await;
+    let cs = list(&r["devices"][0]["computers"]);
+    assert_eq!(r["devices"][0]["device"], "Maya");
+    let names: BTreeSet<&str> = cs.iter().map(|c| c["computer"].as_str().unwrap()).collect();
+    assert_eq!(names, BTreeSet::from(["Chrome on Mac", "Desk"]));
+    assert!(cs[0]["first_seen"].as_str().unwrap().ends_with('Z'));
+    assert!(cs[0]["last_seen"].as_str().unwrap().ends_with('Z'));
+    assert!(!r.to_string().contains(&dev.key));
+    let one = app
+        .tool("list_computers", json!({ "device": "maya" }))
+        .await;
+    assert_eq!(list(&one["devices"]).len(), 1);
+
+    let events = app.tool("list_events", json!({})).await;
+    let from_desk = list(&events["events"])
+        .iter()
+        .find(|e| e["url"] == "https://b.test/")
+        .unwrap();
+    assert_eq!(from_desk["computer"], "Desk");
+    let summary = app.tool("activity_summary", json!({})).await;
+    assert_eq!(list(&summary["devices"][0]["pages_by_computer"]).len(), 2);
+}
+
+#[test]
+fn an_old_database_gains_the_computers_table_and_column() {
+    let dir = TempDir::new().unwrap();
+    let cfg = Config {
+        data_dir: dir.path().to_path_buf(),
+        admin_key: ADMIN.1.to_string(),
+        feed_url: String::new(),
+        ads_feed_url: String::new(),
+        ..Config::default()
+    };
+    {
+        let conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE devices (id TEXT PRIMARY KEY, name TEXT NOT NULL, \
+               kind TEXT NOT NULL DEFAULT 'browser', key TEXT NOT NULL UNIQUE, \
+               created_at REAL NOT NULL, last_seen REAL);
+             CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, device_id TEXT NOT NULL, \
+               ts REAL NOT NULL, url TEXT NOT NULL, domain TEXT NOT NULL, title TEXT, \
+               score INTEGER NOT NULL, verdict TEXT NOT NULL, reasons TEXT);
+             INSERT INTO events (device_id, ts, url, domain, score, verdict) \
+               VALUES ('d', 1, 'https://old.test/', 'old.test', 0, 'allow');",
+        )
+        .unwrap();
+    }
+    db::init(&cfg).unwrap();
+    db::init(&cfg).unwrap(); // running again changes nothing
+    let conn = db::open(&cfg).unwrap();
+    let id: Option<i64> = conn
+        .query_row("SELECT computer_id FROM events", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(id, None);
+    conn.execute(
+        "INSERT INTO computers (device_id, install_id, first_seen, last_seen) VALUES ('d','x',1,1)",
+        [],
+    )
+    .unwrap();
 }

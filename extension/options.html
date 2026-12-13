@@ -22,7 +22,11 @@ or guardian can read, and can alert them. Nothing is sent to the developer of Sh
 server address starts with <b>http://</b>, the data is sent <b>unencrypted</b>; an address starting with
 <b>https://</b> is encrypted in transit.
 <a href="https://github.com/selbereth/shepherd/blob/main/PRIVACY.md" target="_blank">Privacy policy</a></p>
+<p>Shepherd also sends a random ID for this browser installation and this computer's name (below), so the
+parent can tell computers apart on the dashboard.</p>
 <label><input type="checkbox" id="consent"> I have read this and agree to Shepherd collecting and sending this data.</label>
+<p>Settings sync to your other computers signed into this Chrome profile; tick the agreement once on each computer.</p>
+<label>This computer's name (optional) <input type="text" id="cname" maxlength="60"></label>
 <section id="pair">
 <h2>Connect to a server</h2>
 <p>The quickest way: in the Shepherd dashboard press <b>Add device</b>, then enter the server address here and press Connect.
@@ -34,4 +38,5 @@ Nothing needs copying.</p>
 <label>Server URL <input type="text" id="server" placeholder="https://shepherd.example.com"></label>
 <label>Device key <input type="password" id="key"></label>
 <button id="save">Save</button> <span id="ok"></span>
+<script src="settings.js"></script>
 <script src="options.js"></script>

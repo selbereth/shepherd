@@ -35,6 +35,9 @@ const MAX_TITLE_CHARS: i64 = 300;
 /// Used to call a device offline when offline alerts are turned off.
 const DEFAULT_OFFLINE_MINUTES: i64 = 15;
 
+/// The name shown for a computer (table alias `c`): the parent's name, else the browser's.
+const COMPUTER: &str = "COALESCE(c.name, c.client_name, 'Unnamed computer')";
+
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
@@ -197,6 +200,21 @@ fn tools() -> Value {
             "annotations": annotations,
         },
         {
+            "name": "list_computers",
+            "title": "List the computers behind each device",
+            "description": format!(
+                "List the computers (browsers) that have checked in under each device, with the \
+                 name the parent gave it or the name the browser reported, and when it was first \
+                 and last seen (UTC). Never includes keys. {UNTRUSTED}"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": { "device": device },
+                "additionalProperties": false
+            },
+            "annotations": annotations,
+        },
+        {
             "name": "activity_summary",
             "title": "Summarise browsing activity",
             "description": format!(
@@ -267,6 +285,7 @@ fn call_tool(st: &AppState, params: &Value) -> Result<Value, (i64, String)> {
         "list_devices" => list_devices,
         "activity_summary" => activity_summary,
         "list_events" => list_events,
+        "list_computers" => list_computers,
         _ => return Err((INVALID_PARAMS, format!("Unknown tool: {name}"))),
     };
     let args = match &params["arguments"] {
@@ -400,8 +419,19 @@ fn activity_summary(
                 rusqlite::params![id, since],
             )
         };
+        let by_computer = rows(
+            db,
+            &format!(
+                "SELECT {} AS computer, COUNT(*) AS pages FROM events e \
+                 JOIN computers c ON c.id = e.computer_id \
+                 WHERE e.device_id = ? AND e.ts > ? GROUP BY c.id ORDER BY pages DESC, computer",
+                COMPUTER
+            ),
+            rusqlite::params![id, since],
+        )?;
         out.push(json!({
             "device": name,
+            "pages_by_computer": by_computer,
             "pages": counts,
             "top_domains_visited": top("verdict != 'block'")?,
             "top_flagged_domains": top("verdict != 'allow'")?,
@@ -422,10 +452,12 @@ fn list_events(
 
     let mut sql = format!(
         "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', e.ts, 'unixepoch') AS time, \
-           COALESCE(d.name, '(removed device)') AS device, e.verdict, \
+           COALESCE(d.name, '(removed device)') AS device, \
+           CASE WHEN c.id IS NULL THEN NULL ELSE {COMPUTER} END AS computer, e.verdict, \
            substr(e.url, 1, {MAX_URL_CHARS}) AS url, \
            substr(e.title, 1, {MAX_TITLE_CHARS}) AS title, e.reasons \
-         FROM events e LEFT JOIN devices d ON d.id = e.device_id WHERE e.ts > ?"
+         FROM events e LEFT JOIN devices d ON d.id = e.device_id \
+         LEFT JOIN computers c ON c.id = e.computer_id WHERE e.ts > ?"
     );
     let mut values = vec![Sql::Real(now() - (days * 86400) as f64)];
     if let Some(verdict) = verdict {
@@ -449,4 +481,28 @@ fn list_events(
     let more = events.len() as i64 > limit;
     events.truncate(limit as usize);
     Ok(json!({ "days": days, "events": events, "more_available": more }))
+}
+
+fn list_computers(
+    _st: &AppState,
+    db: &Connection,
+    args: &Map<String, Value>,
+) -> Result<Value, Failure> {
+    let wanted = text_arg(args, "device")?;
+    let ids = devices(db, wanted)?;
+    let mut out = Vec::new();
+    for (id, name) in ids {
+        let list = rows(
+            db,
+            &format!(
+                "SELECT {COMPUTER} AS computer, \
+                   strftime('%Y-%m-%dT%H:%M:%SZ', c.first_seen, 'unixepoch') AS first_seen, \
+                   strftime('%Y-%m-%dT%H:%M:%SZ', c.last_seen, 'unixepoch') AS last_seen \
+                 FROM computers c WHERE c.device_id = ? ORDER BY c.last_seen DESC, c.id"
+            ),
+            [&id],
+        )?;
+        out.push(json!({ "device": name, "computers": list }));
+    }
+    Ok(json!({ "devices": out }))
 }

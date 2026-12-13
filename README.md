@@ -56,13 +56,13 @@ To roll back, set the image to the previous `sha-...` tag and restore the old `h
 
 ## Dashboard
 Open `http://<server>:8080/` and sign in with your admin key. It shows what was blocked or flagged,
-lets you ban or unban sites, add and remove devices, and send a test alert. Put it behind HTTPS
+lets you ban or unban sites, add and remove devices, name and remove the computers behind each device, and send a test alert. Put it behind HTTPS
 (a reverse proxy) if you expose it beyond your home network.
 
 ## Ask Claude what your kids have been up to
 The server has a read-only [MCP](https://modelcontextprotocol.io) endpoint at `/mcp`, so you can ask
-Claude things like "what have my kids been up to this week?". It can list devices, summarise activity
-and list visited pages. It cannot change anything. It is off until you set a token.
+Claude things like "what have my kids been up to this week?". It can list devices and their computers, summarise activity
+and list visited pages (tools `list_devices`, `list_computers`, `activity_summary`, `list_events`). It cannot change anything. It is off until you set a token.
 
 > **Warning:** anyone who has this token can read your children's browsing history: every logged
 > URL and page title. Treat it like a password, only send it over HTTPS, and change it if it leaks.
@@ -85,6 +85,22 @@ same machine.
 authentication, and have the key sent as the header `Authorization: Bearer <token>`. Claude connects
 from Anthropic's servers, so the address must be reachable from the internet over HTTPS. In your
 reverse proxy, forward **only** the path `/mcp`, so the dashboard and admin API stay private.
+
+## Computers, tags and settings sync
+**Settings sync (extension 0.3.2 and later).** The server address and device key are saved in Chrome sync, so every
+computer signed into the same Chrome profile picks them up: set Shepherd up once and the other computers need no
+pairing. The agreement to the data notice is **not** synced: tick it once on each computer, and nothing is sent from a
+computer until you do. If Chrome sync is unavailable the settings stay on that computer only. Settings made by a
+managed policy still take priority, and a 0.3.1 setup stored locally keeps working and is copied to sync.
+
+**Computer tags.** Each installation makes a random install ID (kept on that computer only, never synced) and has an
+optional name, "This computer's name" on the options page (default guess such as "Chrome on Mac"). Both are sent as the
+headers `X-Shepherd-Install` and `X-Shepherd-Computer` with every request to your server, so the activity log can say
+which computer a visit came from. Nothing else about the computer is sent.
+
+**Computers list.** The first request from a new install ID adds a computer to its device (Devices tab, "new computer"
+for 24 hours). Give it your own name there; your name wins over the one the browser reports. Removing a computer keeps
+its past activity, and it reappears if it checks in again. A request with a missing or invalid install ID simply has no computer.
 
 ## Alerts
 Configure one or more channels; unset ones are skipped.
@@ -126,7 +142,8 @@ data notice. Any `http://` or `https://` address is accepted. A plain `http://` 
 
 ## Admin
 - `POST /admin/banned {"domain": "..."}` / `DELETE /admin/banned/{domain}`
-- `GET /admin/events?verdict=block`
+- `GET /admin/events?verdict=block` (each event has `computer`, the display name or null)
+- `GET /admin/devices/{id}/computers`, `PATCH /admin/computers/{id} {"name": "..." | null}` (max 60 characters; null clears it), `DELETE /admin/computers/{id}`
 - `GET /admin/settings` / `PUT /admin/settings {"auto_ban": true}`: auto-ban, also a switch on the dashboard's Banned sites tab. When on, a page that scores as block bans its whole site (reason `auto: ...`). `SHEPHERD_AUTO_BAN` is only the starting value; once the setting is saved in the dashboard, the saved value wins and takes effect at once, without a restart.
 
 ## Develop the server
@@ -138,6 +155,8 @@ From `server/`, with Rust installed:
     cargo run --bin score_pages -- https://example.com/page saved_page.html
 
 `score_pages` shows which scoring rule would catch a page. It prints scores and counts, never page text.
+
+Extension tests (Node, no browser): `node --test extension-tests/settings.test.js` from the repo root.
 
 ## Extension releases
 Every push to `main` that builds the extension publishes a GitHub release `extension-v<version>`

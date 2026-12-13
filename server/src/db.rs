@@ -33,6 +33,16 @@ CREATE TABLE IF NOT EXISTS events (
     verdict TEXT NOT NULL,
     reasons TEXT
 );
+CREATE TABLE IF NOT EXISTS computers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id TEXT NOT NULL,
+    install_id TEXT NOT NULL,
+    name TEXT,
+    client_name TEXT,
+    first_seen REAL NOT NULL,
+    last_seen REAL NOT NULL,
+    UNIQUE (device_id, install_id)
+);
 CREATE TABLE IF NOT EXISTS feed_domains (domain TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS ads_domains (domain TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS ads_allow (domain TEXT PRIMARY KEY, added_at REAL NOT NULL);
@@ -58,6 +68,12 @@ pub fn init(cfg: &Config) -> anyhow::Result<()> {
         .exists([])?;
     if !has_last_seen {
         conn.execute("ALTER TABLE devices ADD COLUMN last_seen REAL", [])?;
+    }
+    let has_computer_id = conn
+        .prepare("SELECT 1 FROM pragma_table_info('events') WHERE name = 'computer_id'")?
+        .exists([])?;
+    if !has_computer_id {
+        conn.execute("ALTER TABLE events ADD COLUMN computer_id INTEGER", [])?;
     }
     if cfg.builtin_blocklist {
         seed_blocklist(&mut conn)?;

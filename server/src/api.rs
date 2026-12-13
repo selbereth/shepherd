@@ -133,6 +133,8 @@ enum Route {
     Proceed,
     Devices,
     Device(String),
+    DeviceComputers(String),
+    Computer(String),
     Feeds,
     FeedRefresh(String),
     AdsAllow,
@@ -167,6 +169,10 @@ impl Route {
             ["admin", "pairing", "reject"] => Route::PairReject,
             ["admin", "devices"] => Route::Devices,
             ["admin", "devices", id] if !id.is_empty() => Route::Device(id.to_string()),
+            ["admin", "devices", id, "computers"] if !id.is_empty() => {
+                Route::DeviceComputers(id.to_string())
+            }
+            ["admin", "computers", id] if !id.is_empty() => Route::Computer(id.to_string()),
             ["admin", "feeds"] => Route::Feeds,
             ["admin", "feeds", kind, "refresh"] if !kind.is_empty() => {
                 Route::FeedRefresh(kind.to_string())
@@ -189,6 +195,7 @@ impl Route {
                 method == Method::GET || method == Method::POST
             }
             Route::Settings => method == Method::GET || method == Method::PUT,
+            Route::Computer(_) => method == Method::PATCH || method == Method::DELETE,
             Route::AdminPairing => {
                 method == Method::GET || method == Method::POST || method == Method::DELETE
             }
@@ -204,6 +211,7 @@ impl Route {
             Route::FeedRefresh(_) | Route::TestAlert => "POST",
             Route::PairAccept | Route::PairReject => "POST",
             Route::Device(_) | Route::AdsAllowItem(_) | Route::BanItem(_) => "DELETE",
+            Route::Computer(_) => "PATCH",
             _ => "GET",
         }
     }
@@ -221,6 +229,7 @@ impl Route {
                     | Route::AdminPairing
             ))
             || (method == Method::PUT && matches!(self, Route::Settings))
+            || (method == Method::PATCH && matches!(self, Route::Computer(_)))
     }
 }
 
@@ -378,6 +387,9 @@ fn handle(
                 Route::PairReject => pairing_reject(st),
                 Route::Devices => list_devices(st),
                 Route::Device(id) => delete_device(st, &id),
+                Route::DeviceComputers(id) => list_computers(st, &id),
+                Route::Computer(id) if method == Method::PATCH => rename_computer(st, &id, body),
+                Route::Computer(id) => delete_computer(st, &id),
                 Route::Feeds => feed_status(st),
                 Route::FeedRefresh(kind) => feed_refresh(st, &kind),
                 Route::AdsAllow if post => add_ads_allow(st, body),
@@ -573,6 +585,35 @@ fn float_problem(name: &str) -> Value {
 struct Device {
     id: String,
     name: String,
+    /// The computer that sent this request, if it sent a valid install id.
+    computer: Option<i64>,
+}
+
+const MAX_COMPUTER_NAME_CHARS: usize = 60;
+const MAX_INSTALL_ID_CHARS: usize = 64;
+
+/// SQL for the name shown for a computer, given the table alias.
+fn computer_label(alias: &str) -> String {
+    format!("COALESCE({alias}.name, {alias}.client_name, 'Unnamed computer')")
+}
+
+/// The install id and computer name a client sent. An invalid id means no computer at all.
+fn computer_headers(headers: &HeaderMap) -> Option<(String, Option<String>)> {
+    let id = std::str::from_utf8(header_bytes(headers, "x-shepherd-install")).ok()?;
+    let valid = !id.is_empty()
+        && id.len() <= MAX_INSTALL_ID_CHARS
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if !valid {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(header_bytes(headers, "x-shepherd-computer")).into_owned();
+    let name: String = percent_decode(&raw)
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_COMPUTER_NAME_CHARS)
+        .collect();
+    let name = name.trim().to_string();
+    Some((id.to_string(), Some(name).filter(|n| !n.is_empty())))
 }
 
 fn header_bytes<'a>(headers: &'a HeaderMap, name: &str) -> &'a [u8] {
@@ -592,7 +633,7 @@ fn admin(st: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
 fn device(st: &AppState, headers: &HeaderMap) -> Result<Device, ApiError> {
     let key = String::from_utf8_lossy(header_bytes(headers, "x-device-key"));
     let db = db::open(&st.cfg)?;
-    let dev = db
+    let mut dev = db
         .query_row(
             "SELECT id, name FROM devices WHERE key = ?",
             [key.as_ref()],
@@ -600,6 +641,7 @@ fn device(st: &AppState, headers: &HeaderMap) -> Result<Device, ApiError> {
                 Ok(Device {
                     id: r.get(0)?,
                     name: r.get(1)?,
+                    computer: None,
                 })
             },
         )
@@ -609,6 +651,21 @@ fn device(st: &AppState, headers: &HeaderMap) -> Result<Device, ApiError> {
         "UPDATE devices SET last_seen = ? WHERE id = ?",
         params![now(), dev.id],
     )?;
+    if let Some((install, client_name)) = computer_headers(headers) {
+        let t = now();
+        db.execute(
+            "INSERT INTO computers (device_id, install_id, client_name, first_seen, last_seen) \
+             VALUES (?1, ?2, ?3, ?4, ?4) \
+             ON CONFLICT (device_id, install_id) DO UPDATE SET last_seen = ?4, \
+               client_name = COALESCE(?3, client_name)",
+            params![dev.id, install, client_name, t],
+        )?;
+        dev.computer = Some(db.query_row(
+            "SELECT id FROM computers WHERE device_id = ? AND install_id = ?",
+            params![dev.id, install],
+            |r| r.get(0),
+        )?);
+    }
     Ok(dev)
 }
 
@@ -670,8 +727,8 @@ fn is_banned(db: &Connection, domain: &str) -> rusqlite::Result<Option<&'static 
 }
 
 const INSERT_EVENT: &str =
-    "INSERT INTO events (device_id, ts, url, domain, title, score, verdict, reasons) \
-     VALUES (?,?,?,?,?,?,?,?)";
+    "INSERT INTO events (device_id, ts, url, domain, title, score, verdict, reasons, computer_id) \
+     VALUES (?,?,?,?,?,?,?,?,?)";
 
 // ---- client API (extension / android app) ----
 
@@ -723,7 +780,8 @@ fn check(st: &AppState, dev: &Device, body: Body) -> Reply {
                 title,
                 score,
                 verdict,
-                reasons.join("; ")
+                reasons.join("; "),
+                dev.computer
             ],
         )?;
     }
@@ -789,7 +847,8 @@ fn proceed(st: &AppState, dev: &Device, body: Body) -> Reply {
             "",
             0,
             "allow",
-            "proceeded past ad/tracker/malware block"
+            "proceeded past ad/tracker/malware block",
+            dev.computer
         ],
     )?;
     ok()
@@ -1058,8 +1117,108 @@ fn list_devices(st: &AppState) -> Reply {
 
 fn delete_device(st: &AppState, id: &str) -> Reply {
     let db = db::open(&st.cfg)?;
+    db.execute(
+        "UPDATE events SET computer_id = NULL WHERE computer_id IN \
+         (SELECT id FROM computers WHERE device_id = ?)",
+        [id],
+    )?;
+    db.execute("DELETE FROM computers WHERE device_id = ?", [id])?;
     db.execute("DELETE FROM devices WHERE id = ?", [id])?;
     st.alerts.forget(id);
+    ok()
+}
+
+fn list_computers(st: &AppState, device_id: &str) -> Reply {
+    let db = db::open(&st.cfg)?;
+    let known: bool = db
+        .prepare("SELECT 1 FROM devices WHERE id = ?")?
+        .exists([device_id])?;
+    if !known {
+        return Err(detail(StatusCode::NOT_FOUND, "no such device"));
+    }
+    let sql = format!(
+        "SELECT c.id, c.device_id, c.name, c.client_name, {} AS computer, \
+           c.first_seen, c.last_seen \
+         FROM computers c WHERE c.device_id = ? ORDER BY c.first_seen, c.id",
+        computer_label("c")
+    );
+    reply(Value::Array(rows(&db, &sql, [device_id])?))
+}
+
+fn computer_id(id: &str) -> Result<i64, ApiError> {
+    id.parse()
+        .map_err(|_| detail(StatusCode::NOT_FOUND, "no such computer"))
+}
+
+/// `{"name": "..."}` gives the computer a name; `{"name": null}` (or an empty string) clears it.
+fn rename_computer(st: &AppState, id: &str, body: Body) -> Reply {
+    let id = computer_id(id)?;
+    let Body::Json(Value::Object(map)) = body else {
+        return Err(ApiError::Invalid(vec![problem(
+            "model_attributes_type",
+            json!(["body"]),
+            "Input should be a valid dictionary or object to extract fields from",
+        )]));
+    };
+    let name = match map.get("name") {
+        Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let s = s.trim();
+            if s.chars().count() > MAX_COMPUTER_NAME_CHARS {
+                return Err(ApiError::Invalid(vec![problem(
+                    "string_too_long",
+                    json!(["body", "name"]),
+                    &format!("String should have at most {MAX_COMPUTER_NAME_CHARS} characters"),
+                )]));
+            }
+            Some(s.to_string()).filter(|s| !s.is_empty())
+        }
+        Some(_) => {
+            return Err(ApiError::Invalid(vec![problem(
+                "string_type",
+                json!(["body", "name"]),
+                "Input should be a valid string",
+            )]))
+        }
+        None => {
+            return Err(ApiError::Invalid(vec![problem(
+                "missing",
+                json!(["body", "name"]),
+                "Field required",
+            )]))
+        }
+    };
+    let db = db::open(&st.cfg)?;
+    let changed = db.execute(
+        "UPDATE computers SET name = ? WHERE id = ?",
+        params![name, id],
+    )?;
+    if changed == 0 {
+        return Err(detail(StatusCode::NOT_FOUND, "no such computer"));
+    }
+    let sql = format!(
+        "SELECT c.id, c.device_id, c.name, c.client_name, {} AS computer, \
+           c.first_seen, c.last_seen FROM computers c WHERE c.id = ?",
+        computer_label("c")
+    );
+    let one = rows(&db, &sql, [id])?
+        .into_iter()
+        .next()
+        .unwrap_or(Value::Null);
+    reply(one)
+}
+
+/// Forget a computer. Its events stay, without a computer. It comes back if it checks in again.
+fn delete_computer(st: &AppState, id: &str) -> Reply {
+    let id = computer_id(id)?;
+    let mut db = db::open(&st.cfg)?;
+    let tx = db.transaction()?;
+    tx.execute(
+        "UPDATE events SET computer_id = NULL WHERE computer_id = ?",
+        [id],
+    )?;
+    tx.execute("DELETE FROM computers WHERE id = ?", [id])?;
+    tx.commit()?;
     ok()
 }
 
@@ -1233,8 +1392,12 @@ fn events(st: &AppState, query: &HashMap<String, String>) -> Reply {
     }
     let limit = limit.ok_or_else(|| anyhow::anyhow!("limit out of range"))?;
 
-    let mut sql = String::from(
-        "SELECT e.*, d.name AS device_name FROM events e LEFT JOIN devices d ON d.id = e.device_id",
+    let mut sql = format!(
+        "SELECT e.*, d.name AS device_name, \
+           CASE WHEN c.id IS NULL THEN NULL ELSE {} END AS computer \
+         FROM events e LEFT JOIN devices d ON d.id = e.device_id \
+         LEFT JOIN computers c ON c.id = e.computer_id",
+        computer_label("c")
     );
     let mut wheres = Vec::new();
     let mut args = Vec::new();

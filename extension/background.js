@@ -1,12 +1,9 @@
 // Syncs the banned-domain list into declarativeNetRequest rules and relays
 // page reports from the content script to the shepherd server.
+importScripts("settings.js");
 const SYNC_MINUTES = 5;
 
-async function cfg() {
-  const { server, key } = await chrome.storage.managed?.get(["server", "key"]).catch(() => ({})) ?? {};
-  if (server && key) return { server, key };
-  return chrome.storage.local.get(["server", "key"]);
-}
+const cfg = readConnection;
 
 const consented = async () => Boolean((await chrome.storage.local.get("consent")).consent);
 
@@ -23,7 +20,7 @@ async function api(path, init = {}) {
   if (!server || !key) throw new Error("not configured");
   const res = await fetch(server.replace(/\/$/, "") + path, {
     ...init,
-    headers: { "Content-Type": "application/json", "X-Device-Key": key },
+    headers: { "Content-Type": "application/json", "X-Device-Key": key, ...(await computerHeaders()) },
   });
   if (!res.ok) throw new Error(`${path} -> ${res.status}`);
   return res.json();
@@ -119,7 +116,7 @@ chrome.runtime.onInstalled.addListener(async () => {
 });
 chrome.runtime.onStartup.addListener(() => { showState(); syncAll(); });
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === "local" && (changes.consent || changes.server || changes.key)) { showState(); syncAll(); }
+  if ((area === "local" || area === "sync") && (changes.consent || changes.server || changes.key)) { showState(); syncAll(); }
 });
 chrome.alarms.onAlarm.addListener((a) => a.name === "sync" && syncAll());
 

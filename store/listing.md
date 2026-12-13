@@ -15,7 +15,7 @@ Description:
 Single purpose: Parental web filtering: check the pages opened in this browser with the family's own server and block unsafe sites.
 
 Justifications:
-- storage: saves the server URL, device key, agreement and block-list version; reads managed policy settings.
+- storage: saves the server URL and device key (in Chrome sync, so the family's other computers share them), the agreement, a random install ID, an optional computer name and the block-list version; reads managed policy settings.
 - declarativeNetRequest: blocks banned, adult, ad, tracker and malware domains.
 - alarms: refreshes the block lists every 5 minutes.
 - webNavigation: remembers the address a tab tried to open so the warning page can offer to continue to it.
@@ -24,7 +24,7 @@ Justifications:
 Remote code: No. (The server returns domain lists and verdicts, never code.)
 
 Data collected: Web history; Website content. Also tick any other type the form says page text can include.
-Certify all the Limited Use statements.
+The extension also sends a random install ID and an optional computer name to the user's own server. Certify all the Limited Use statements.
 Privacy policy URL: https://selbereth.github.io/shepherd/privacy.html
 
 ## Distribution

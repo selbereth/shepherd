@@ -138,15 +138,16 @@ async function viewActivity() {
   return [
     h("div", { class: "row" }, sel, h("span", { class: "muted" }, `${rows.length} shown, ${rangeLabel()}`)),
     h("div", { class: "scroll" }, h("table", {},
-      h("thead", {}, h("tr", {}, ...["When", "Device", "Result", "Page", "Why", ""].map((t) => h("th", {}, t)))),
+      h("thead", {}, h("tr", {}, ...["When", "Device", "Computer", "Result", "Page", "Why", ""].map((t) => h("th", {}, t)))),
       h("tbody", {}, rows.length ? rows.map((e) => h("tr", {},
         h("td", { class: "nw" }, fmt(e.ts)),
         h("td", { class: "nw" }, e.device_name || e.device_id),
+        h("td", { class: "nw" }, e.computer || ""),
         h("td", { class: "nw" }, pill(e.verdict), " ", String(e.score)),
         h("td", { class: "page" }, h("div", {}, e.title || e.domain), h("div", { class: "muted" }, e.url)),
         h("td", { class: "why" }, e.reasons || ""),
         h("td", { class: "nw" }, h("button", { onclick: async () => { await api("/admin/banned", { method: "POST", body: JSON.stringify({ domain: e.domain, reason: "from activity" }) }); render(); } }, "Ban site")),
-      )) : [h("tr", {}, h("td", { colspan: "6", class: "muted" }, "No visits recorded yet."))]))),
+      )) : [h("tr", {}, h("td", { colspan: "7", class: "muted" }, "No visits recorded yet."))]))),
   ];
 }
 
@@ -433,6 +434,7 @@ function showPairing(name) {
 
 async function viewDevices(stats) {
   const rows = await api("/admin/devices");
+  const computers = await Promise.all(rows.map((d) => api(`/admin/devices/${encodeURIComponent(d.id)}/computers`)));
   const name = h("input", { placeholder: "Device name, e.g. Maya's laptop" });
   const create = async () => {
     if (!name.value.trim()) return;
@@ -465,9 +467,38 @@ async function viewDevices(stats) {
             if (confirm(`Remove ${d.name}? Its extension will stop working.`)) { await api("/admin/devices/" + d.id, { method: "DELETE" }); render(); } } }, "Remove")));
       }) : [h("tr", {}, h("td", { colspan: "4", class: "muted" }, "No devices yet."))])));
   };
+  // Each browser installation that checked in under a device. A computer first seen in the last 24 hours is marked new.
+  const computerList = (d, list) => {
+    const rowFor = (c) => {
+      const input = h("input", { placeholder: c.client_name || "Name this computer", maxlength: "60", "aria-label": "Name for this computer" });
+      input.value = c.name || "";
+      const save = async () => {
+        await api("/admin/computers/" + c.id, { method: "PATCH", body: JSON.stringify({ name: input.value.trim() || null }) });
+        render();
+      };
+      input.addEventListener("keydown", (e) => e.key === "Enter" && save());
+      const fresh = Date.now() / 1000 - c.first_seen < 86400;
+      return h("tr", {},
+        h("td", {}, c.computer, fresh ? [" ", h("span", { class: "pill ok" }, "new computer")] : "",
+          c.name && c.client_name && c.name !== c.client_name ? h("div", { class: "muted" }, "Reports itself as " + c.client_name) : ""),
+        h("td", { class: "nw" }, fmt(c.first_seen)),
+        h("td", { class: "nw" }, ago(c.last_seen)),
+        h("td", {}, input, " ", h("button", { onclick: save }, "Rename")),
+        h("td", {}, h("button", { class: "danger", onclick: async () => {
+          if (confirm(`Remove ${c.computer} from the list? Its past activity stays. It reappears if it checks in again.`)) {
+            await api("/admin/computers/" + c.id, { method: "DELETE" }); render(); } } }, "Remove")));
+    };
+    return h("div", {},
+      h("h3", {}, `Computers on ${d.name}`),
+      h("div", { class: "scroll" }, h("table", {},
+        h("thead", {}, h("tr", {}, ...["Computer", "First seen", "Last seen", "Name", ""].map((t) => h("th", {}, t)))),
+        h("tbody", {}, list.length ? list.map(rowFor)
+          : [h("tr", {}, h("td", { colspan: "5", class: "muted" }, "No computers yet. They appear when an updated extension checks in."))]))));
+  };
   return [
     h("div", { class: "row" }, name, h("button", { class: "primary", onclick: create }, "Add device"), test),
     mk(rows),
+    ...rows.map((d, i) => computerList(d, computers[i])),
   ];
 }
 
