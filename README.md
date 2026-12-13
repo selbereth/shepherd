@@ -21,7 +21,7 @@ services:
       PUID: 1000                     # run as this user id (match your host user: `id -u`)
       PGID: 1000                     # run as this group id (`id -g`)
       SHEPHERD_ADMIN_KEY: change-me  # long random string, e.g. `openssl rand -hex 24`
-      SHEPHERD_AUTO_BAN: "false"     # ban a domain automatically when a page scores as block
+      SHEPHERD_AUTO_BAN: "false"     # starting value of the auto-ban setting; the dashboard switch overrides it
       SHEPHERD_WARN_SCORE: "5"
       SHEPHERD_BLOCK_SCORE: "10"
       # Alerts: set any of these. ntfy is the simplest (install the ntfy app, subscribe to your topic).
@@ -113,7 +113,7 @@ data notice. Any `http://` or `https://` address is accepted. A plain `http://` 
 ## Admin
 - `POST /admin/banned {"domain": "..."}` / `DELETE /admin/banned/{domain}`
 - `GET /admin/events?verdict=block`
-- `SHEPHERD_AUTO_BAN=true` bans a domain automatically when a page scores as block.
+- `GET /admin/settings` / `PUT /admin/settings {"auto_ban": true}`: auto-ban, also a switch on the dashboard's Banned sites tab. When on, a page that scores as block bans its whole site (reason `auto: ...`). `SHEPHERD_AUTO_BAN` is only the starting value; once the setting is saved in the dashboard, the saved value wins and takes effect at once, without a restart.
 
 ## Develop the server
 From `server/`, with Rust installed:

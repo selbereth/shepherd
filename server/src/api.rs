@@ -134,6 +134,7 @@ enum Route {
     BanItem(String),
     Events,
     Stats,
+    Settings,
     TestAlert,
 }
 
@@ -159,6 +160,7 @@ impl Route {
             ["admin", "banned", d] if !d.is_empty() => Route::BanItem(d.to_string()),
             ["admin", "events"] => Route::Events,
             ["admin", "stats"] => Route::Stats,
+            ["admin", "settings"] => Route::Settings,
             ["admin", "alerts", "test"] => Route::TestAlert,
             _ => return None,
         })
@@ -169,6 +171,7 @@ impl Route {
             Route::Devices | Route::AdsAllow | Route::BanList => {
                 method == Method::GET || method == Method::POST
             }
+            Route::Settings => method == Method::GET || method == Method::PUT,
             _ => method.as_str() == self.allow(),
         }
     }
@@ -185,11 +188,12 @@ impl Route {
     }
 
     fn takes_body(&self, method: &Method) -> bool {
-        method == Method::POST
+        (method == Method::POST
             && matches!(
                 self,
                 Route::Check | Route::Proceed | Route::Devices | Route::AdsAllow | Route::BanList
-            )
+            ))
+            || (method == Method::PUT && matches!(self, Route::Settings))
     }
 }
 
@@ -343,6 +347,8 @@ fn handle(
                 Route::BanItem(domain) => unban(st, &domain),
                 Route::Events => events(st, query),
                 Route::Stats => stats(st, query),
+                Route::Settings if method == Method::PUT => put_settings(st, body),
+                Route::Settings => get_settings(st),
                 Route::TestAlert => test_alert(st),
                 _ => Err(detail(StatusCode::NOT_FOUND, "Not Found")),
             }
@@ -453,6 +459,21 @@ impl Fields {
         self.errors
             .push(problem(error.0, json!(["body", name]), &error.1));
         String::new()
+    }
+
+    fn bool(&mut self, name: &str) -> bool {
+        match self.map.remove(name) {
+            Some(Value::Bool(b)) => return b,
+            Some(_) => self.errors.push(problem(
+                "bool_type",
+                json!(["body", name]),
+                "Input should be a valid boolean",
+            )),
+            None => self
+                .errors
+                .push(problem("missing", json!(["body", name]), "Field required")),
+        }
+        false
     }
 
     fn finish(self) -> Result<(), ApiError> {
@@ -628,7 +649,7 @@ fn check(st: &AppState, dev: &Device, body: Body) -> Reply {
         None => {
             let res = scoring::score_page(&url, &title, &text, &rating);
             let verdict = scoring::verdict_for(res.score, st.cfg.warn_score, st.cfg.block_score);
-            if verdict == "block" && st.cfg.auto_ban && !domain.is_empty() {
+            if verdict == "block" && !domain.is_empty() && db::auto_ban(&tx, &st.cfg)? {
                 tx.execute(
                     "INSERT OR IGNORE INTO banned_domains VALUES (?, ?, ?)",
                     params![domain, format!("auto: {}", res.reasons.join("; ")), now()],
@@ -766,6 +787,31 @@ fn delete_device(st: &AppState, id: &str) -> Reply {
     db.execute("DELETE FROM devices WHERE id = ?", [id])?;
     st.alerts.forget(id);
     ok()
+}
+
+// Settings changed in the dashboard. The database value wins; until one is saved, the
+// environment variable is the value. To add a setting: give it a key here and in `settings_json`.
+fn settings_json(st: &AppState) -> Reply {
+    let db = db::open(&st.cfg)?;
+    let stored = db::bool_setting(&db, "auto_ban")?;
+    reply(json!({
+        "auto_ban": stored.unwrap_or(st.cfg.auto_ban),
+        "auto_ban_default": st.cfg.auto_ban,
+        "auto_ban_source": if stored.is_some() { "database" } else { "environment" },
+    }))
+}
+
+fn get_settings(st: &AppState) -> Reply {
+    settings_json(st)
+}
+
+fn put_settings(st: &AppState, body: Body) -> Reply {
+    let mut f = Fields::new(body)?;
+    let auto_ban = f.bool("auto_ban");
+    f.finish()?;
+    let db = db::open(&st.cfg)?;
+    db::set_bool_setting(&db, "auto_ban", auto_ban)?;
+    settings_json(st)
 }
 
 fn feed_status(st: &AppState) -> Reply {

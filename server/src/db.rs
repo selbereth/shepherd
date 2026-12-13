@@ -95,6 +95,29 @@ fn seed_blocklist(conn: &mut Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A yes/no setting changed in the dashboard, kept in the `meta` table as "true" or "false".
+/// `None` if nobody has set it, in which case the environment's value is the default.
+pub fn bool_setting(conn: &Connection, key: &str) -> rusqlite::Result<Option<bool>> {
+    let v: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = ?", [key], |r| r.get(0))
+        .optional()?;
+    Ok(v.map(|v| v == "true"))
+}
+
+pub fn set_bool_setting(conn: &Connection, key: &str, value: bool) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO meta VALUES (?, ?)",
+        params![key, value.to_string()],
+    )?;
+    Ok(())
+}
+
+/// Whether a blocked page bans its whole site: the dashboard's choice if there is one,
+/// otherwise `SHEPHERD_AUTO_BAN`.
+pub fn auto_ban(conn: &Connection, cfg: &Config) -> rusqlite::Result<bool> {
+    Ok(bool_setting(conn, "auto_ban")?.unwrap_or(cfg.auto_ban))
+}
+
 /// Unix time in seconds.
 pub fn now() -> f64 {
     SystemTime::now()

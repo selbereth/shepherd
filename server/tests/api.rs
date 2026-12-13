@@ -235,6 +235,144 @@ async fn test_banned_domain_includes_subdomains() {
     assert_eq!(r["verdict"], "allow");
 }
 
+// ---- settings ----
+
+impl App {
+    async fn put_settings(&self, body: Value) -> (StatusCode, Value) {
+        let (status, text) = self
+            .request(Method::PUT, "/admin/settings", Some(ADMIN), Some(body))
+            .await;
+        (status, serde_json::from_str(&text).unwrap())
+    }
+
+    /// A page labelled adult by its own rating: scores as block.
+    async fn check_adult(&self, dev: &Device, url: &str) -> Value {
+        let body =
+            json!({ "url": url, "text": "Sign in", "rating": "RTA-5042-1996-1400-1577-RTA" });
+        self.device_post(dev, "/api/check", body).await
+    }
+
+    async fn is_auto_banned(&self, domain: &str) -> bool {
+        let rows = self.admin_get("/admin/banned").await;
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["domain"] == domain && r["reason"].as_str().unwrap().starts_with("auto:"))
+    }
+}
+
+#[tokio::test]
+async fn test_settings_default_comes_from_the_environment() {
+    let off = app().admin_get("/admin/settings").await;
+    assert_eq!(off["auto_ban"], false);
+    assert_eq!(off["auto_ban_default"], false);
+    assert_eq!(off["auto_ban_source"], "environment");
+    let on = app_with(|c| c.auto_ban = true)
+        .admin_get("/admin/settings")
+        .await;
+    assert_eq!(on["auto_ban"], true);
+    assert_eq!(on["auto_ban_default"], true);
+    assert_eq!(on["auto_ban_source"], "environment");
+}
+
+#[tokio::test]
+async fn test_settings_toggle_persists_and_overrides_the_environment() {
+    let app = app();
+    let (status, v) = app.put_settings(json!({ "auto_ban": true })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["auto_ban"], true);
+    assert_eq!(v["auto_ban_source"], "database");
+    let v = app.admin_get("/admin/settings").await;
+    assert_eq!(v["auto_ban"], true);
+    assert_eq!(v["auto_ban_default"], false);
+    assert_eq!(v["auto_ban_source"], "database");
+    app.put_settings(json!({ "auto_ban": false })).await;
+    assert_eq!(app.admin_get("/admin/settings").await["auto_ban"], false);
+
+    // The saved value beats the environment, and survives a fresh connection to the same data.
+    let app = app_with(|c| c.auto_ban = true);
+    app.put_settings(json!({ "auto_ban": false })).await;
+    let v = app.admin_get("/admin/settings").await;
+    assert_eq!(v["auto_ban"], false);
+    assert_eq!(v["auto_ban_default"], true);
+    assert_eq!(v["auto_ban_source"], "database");
+    let conn = db::open(&app.state.cfg).unwrap();
+    assert_eq!(db::bool_setting(&conn, "auto_ban").unwrap(), Some(false));
+}
+
+#[tokio::test]
+async fn test_check_bans_automatically_only_when_the_setting_is_on() {
+    let app = app();
+    let dev = app.add_device("t").await;
+    let r = app.check_adult(&dev, "https://off.example/a").await;
+    assert_eq!(r["verdict"], "block");
+    assert!(!app.is_auto_banned("off.example").await);
+
+    app.put_settings(json!({ "auto_ban": true })).await;
+    app.check_adult(&dev, "https://on.example/a").await;
+    assert!(app.is_auto_banned("on.example").await);
+    // A page that does not block bans nothing.
+    app.check(&dev, "https://fine.example/", "hello").await;
+    assert!(!app.is_auto_banned("fine.example").await);
+
+    app.put_settings(json!({ "auto_ban": false })).await;
+    app.check_adult(&dev, "https://off-again.example/a").await;
+    assert!(!app.is_auto_banned("off-again.example").await);
+
+    // The environment value is used until the dashboard sets one.
+    let app = app_with(|c| c.auto_ban = true);
+    let dev = app.add_device("t").await;
+    app.check_adult(&dev, "https://env.example/a").await;
+    assert!(app.is_auto_banned("env.example").await);
+    app.put_settings(json!({ "auto_ban": false })).await;
+    app.check_adult(&dev, "https://env2.example/a").await;
+    assert!(!app.is_auto_banned("env2.example").await);
+}
+
+#[tokio::test]
+async fn test_settings_need_the_admin_key_and_a_valid_body() {
+    let app = app();
+    let dev = app.add_device("t").await;
+    let body = Some(json!({ "auto_ban": true }));
+    let (status, _) = app
+        .request(Method::GET, "/admin/settings", None, None)
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = app
+        .request(Method::PUT, "/admin/settings", None, body.clone())
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let key = ("X-Device-Key", dev.key.as_str());
+    let (status, _) = app
+        .request(Method::PUT, "/admin/settings", Some(key), body)
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(app.admin_get("/admin/settings").await["auto_ban"], false);
+
+    for bad in [
+        json!({}),
+        json!({ "auto_ban": "yes" }),
+        json!({ "auto_ban": 1 }),
+    ] {
+        let (status, _) = app.put_settings(bad).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let (status, _) = app
+        .request(Method::PUT, "/admin/settings", Some(ADMIN), None)
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _) = app
+        .request(
+            Method::POST,
+            "/admin/settings",
+            Some(ADMIN),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(app.admin_get("/admin/settings").await["auto_ban"], false);
+}
+
 // ---- alerts, heartbeat, dashboard endpoints ----
 
 #[tokio::test]

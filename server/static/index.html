@@ -37,6 +37,8 @@
   #login { max-width:22rem; margin:20vh auto; }
   #login input { width:100%; margin:.6rem 0; }
   .scroll { overflow-x:auto; }
+  .switch { display:flex; align-items:flex-start; gap:.6rem; cursor:pointer; }
+  .switch input { width:auto; margin-top:.25rem; }
   .note { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:.8rem 1rem; margin-bottom:.8rem; }
   code { background:var(--bg); padding:.1rem .3rem; border-radius:4px; word-break:break-all; }
   dialog { width:min(34rem, calc(100% - 2rem)); background:var(--card); color:var(--fg); border:1px solid var(--line); border-radius:10px; padding:1.2rem; }
@@ -146,8 +148,33 @@ async function viewActivity() {
   ];
 }
 
+function autoBanSetting(s) {
+  const status = h("span", { class: "muted" });
+  const source = (x) => x.auto_ban_source === "database" ? "Set here in the dashboard."
+    : `Using the server's SHEPHERD_AUTO_BAN setting (${x.auto_ban_default ? "on" : "off"}) until you change it here.`;
+  status.textContent = source(s);
+  const box = h("input", { type: "checkbox", id: "autoban", onchange: async (e) => {
+    const want = e.target.checked;
+    status.textContent = "Saving...";
+    try {
+      const x = await api("/admin/settings", { method: "PUT", body: JSON.stringify({ auto_ban: want }) });
+      box.checked = x.auto_ban;
+      status.textContent = "Saved. " + source(x);
+    } catch (err) {
+      box.checked = !want;
+      status.textContent = "Not saved: " + err.message;
+    }
+  } });
+  box.checked = s.auto_ban;
+  return h("div", { class: "note" },
+    h("label", { class: "switch", for: "autoban" }, box,
+      h("span", {}, h("b", {}, "Ban sites automatically"), h("br"),
+        "When a page scores as blocked, ban its whole site automatically. Auto-banned sites show 'auto:' as the reason and can be unbanned below.")),
+    status);
+}
+
 async function viewBans() {
-  const [rows, feeds] = await Promise.all([api("/admin/banned"), api("/admin/feeds")]);
+  const [rows, feeds, settings] = await Promise.all([api("/admin/banned"), api("/admin/feeds"), api("/admin/settings")]);
   const feed = feeds.adult;
   const feedNote = h("span", { class: "muted" }, !feed.enabled ? "Published adult-site list is off."
     : `Published adult-site list: ${feed.count.toLocaleString()} domains, updated ${ago(feed.updated)}, refreshes every ${feed.every_days} days.` + (feed.error ? ` Last error: ${feed.error}` : ""));
@@ -165,6 +192,7 @@ async function viewBans() {
   };
   input.addEventListener("keydown", (e) => e.key === "Enter" && add());
   return [
+    autoBanSetting(settings),
     h("div", { class: "row" }, input, h("button", { class: "primary", onclick: add }, "Ban site")),
     h("div", { class: "row" }, feedNote, feed.enabled ? refreshBtn : ""),
     h("p", { class: "muted" }, "Subdomains are blocked too. Browsers pick up changes within about 5 minutes."),
