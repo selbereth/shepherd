@@ -22,6 +22,10 @@ CREATE TABLE IF NOT EXISTS banned_domains (
     reason TEXT,
     added_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS allow_domains (
+    pattern TEXT PRIMARY KEY,
+    added_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     device_id TEXT NOT NULL,

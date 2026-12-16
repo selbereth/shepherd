@@ -142,6 +142,11 @@ data notice. Any `http://` or `https://` address is accepted. A plain `http://` 
 
 ## Admin
 - `POST /admin/banned {"domain": "..."}` / `DELETE /admin/banned/{domain}`
+- Un-ban with the allow list (dashboard tab "Allowed sites"): `GET/POST /admin/allowed {"domain": "..."}` / `DELETE /admin/allowed/{pattern}`.
+  `example.com` allows the site and its subdomains, `kids.example.com` carves one part out of a ban,
+  `*.example.com` allows subdomains only, `*` matches any characters (`*.edu`, `example.*`). An allow entry
+  beats manual and automatic bans, the built-in list and the published adult-site list, and skips content scoring.
+  Use it instead of `DELETE /admin/banned/...` for sites banned through a parent domain or the published list.
 - `GET /admin/events?verdict=block` (each event has `computer`, the display name or null)
 - `GET /admin/devices/{id}/computers`, `PATCH /admin/computers/{id} {"name": "..." | null}` (max 60 characters; null clears it), `DELETE /admin/computers/{id}`
 - `GET /admin/settings` / `PUT /admin/settings {"auto_ban": true}`: auto-ban, also a switch on the dashboard's Banned sites tab. When on, a page that scores as block bans its whole site (reason `auto: ...`). `SHEPHERD_AUTO_BAN` is only the starting value; once the setting is saved in the dashboard, the saved value wins and takes effect at once, without a restart.

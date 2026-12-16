@@ -236,6 +236,71 @@ async fn test_banned_domain_includes_subdomains() {
     assert_eq!(r["verdict"], "allow");
 }
 
+#[tokio::test]
+async fn test_allow_list_unbans_in_whole_or_in_part() {
+    let app = app();
+    let dev = app.add_device("t").await;
+    app.admin_post("/admin/banned", Some(json!({ "domain": "bad.test" })))
+        .await;
+
+    // A carve-out: one subdomain of a banned site.
+    let (status, r) = app
+        .admin_post("/admin/allowed", Some(json!({ "domain": "https://www.Kids.bad.test/x" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+    assert_eq!(r["pattern"], "kids.bad.test");
+    assert_eq!(app.check(&dev, "https://kids.bad.test/", "").await["verdict"], "allow");
+    assert_eq!(app.check(&dev, "https://a.kids.bad.test/", "").await["verdict"], "allow");
+    assert_eq!(app.check(&dev, "https://bad.test/", "").await["verdict"], "block");
+    assert_eq!(app.check(&dev, "https://other.bad.test/", "").await["verdict"], "block");
+
+    // Wildcard: subdomains only, not the apex.
+    app.admin_post("/admin/allowed", Some(json!({ "domain": "*.bad.test" })))
+        .await;
+    assert_eq!(app.check(&dev, "https://other.bad.test/", "").await["verdict"], "allow");
+    assert_eq!(app.check(&dev, "https://bad.test/", "").await["verdict"], "block");
+
+    // The extension gets the patterns too.
+    let banned = app.device_get(&dev, "/api/banned").await;
+    assert!(contains(&banned["allow"], "*.bad.test"));
+    let listed = app.admin_get("/admin/allowed").await;
+    assert_eq!(list(&listed).len(), 2);
+
+    // Allowed pages are not content-scored or auto-banned.
+    let r = app.check(&dev, "https://x.bad.test", "nsfw porn hentai nude").await;
+    assert_eq!(r["verdict"], "allow");
+
+    // Banning something already allowed still saves the ban but says what wins.
+    let (_, r) = app
+        .admin_post("/admin/banned", Some(json!({ "domain": "kids.bad.test" })))
+        .await;
+    assert_eq!(r["allowed_by"], "*.bad.test");
+
+    // Removing the entries restores the ban.
+    app.admin_delete("/admin/allowed/*.bad.test").await;
+    app.admin_delete("/admin/allowed/kids.bad.test").await;
+    assert_eq!(app.check(&dev, "https://kids.bad.test/", "").await["verdict"], "block");
+}
+
+#[tokio::test]
+async fn test_allow_list_beats_the_published_adult_list() {
+    let app = app();
+    let dev = app.add_device("t").await;
+    app.admin_post("/admin/banned", Some(json!({ "domain": "bad.test" })))
+        .await;
+    let (status, _) = app
+        .admin_post("/admin/allowed", Some(json!({ "domain": "*" })))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = app
+        .admin_post("/admin/allowed", Some(json!({ "domain": "" })))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    app.admin_post("/admin/allowed", Some(json!({ "domain": "bad.*" })))
+        .await;
+    assert_eq!(app.check(&dev, "https://bad.test/", "").await["verdict"], "allow");
+}
+
 // ---- settings ----
 
 impl App {

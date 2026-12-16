@@ -27,7 +27,7 @@ async function api(path, init = {}) {
 }
 
 // Dynamic rule ids: 1..9999 hard-blocked sites (adult/manual bans), 10000+ the ad/tracker/malware list.
-// Priorities: banned 3 > "proceed anyway" allow 2 > ad/tracker block 1.
+// Priorities: allow-list 4 > banned 3 > "proceed anyway" allow 2 > ad/tracker block 1.
 const ADS_BASE_ID = 10000;
 const ADS_CHUNK = 1000;
 const SUB_RESOURCES = ["sub_frame", "stylesheet", "script", "image", "font", "object", "xmlhttprequest", "ping", "media", "websocket", "other"];
@@ -40,15 +40,27 @@ async function replaceRules(isMine, addRules) {
   });
 }
 
+// Allow-list pattern -> DNR condition. Plain "example.com" covers subdomains; "*" matches any characters.
+function allowCondition(p) {
+  if (!p.includes("*")) return { requestDomains: [p], resourceTypes: ["main_frame"] };
+  const host = p.split("*").map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[^/:?#]*");
+  return { regexFilter: `^https?://([^/:?#]*\\.)?${host}(:[0-9]+)?([/?#]|$)`, resourceTypes: ["main_frame"] };
+}
+
 async function syncBanned() {
   try {
-    const { domains } = await api("/api/banned");
-    await replaceRules((id) => id < ADS_BASE_ID, domains.map((d, i) => ({
+    const { domains, allow = [] } = await api("/api/banned");
+    const bans = domains.map((d, i) => ({
       id: i + 1,
       priority: 3,
       action: { type: "redirect", redirect: { extensionPath: `/blocked.html?domain=${encodeURIComponent(d)}` } },
       condition: { requestDomains: [d], resourceTypes: ["main_frame"] },
-    })));
+    }));
+    // The parent's allow-list beats every ban (priority 4), so un-banning a site or part of one works.
+    const allows = allow.map((p, i) => ({
+      id: domains.length + i + 1, priority: 4, action: { type: "allow" }, condition: allowCondition(p),
+    }));
+    await replaceRules((id) => id < ADS_BASE_ID, [...bans, ...allows]);
   } catch (e) {
     console.warn("shepherd sync failed", e);
   }

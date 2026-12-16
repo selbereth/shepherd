@@ -1,6 +1,7 @@
 //! Shepherd server: a self-hosted web filter for kids' devices.
 
 pub mod alerts;
+pub mod allow;
 pub mod api;
 pub mod blocklist;
 pub mod config;

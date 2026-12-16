@@ -22,6 +22,7 @@ use tower_http::compression::predicate::SizeAbove;
 use tower_http::compression::CompressionLayer;
 
 use crate::alerts::Alerter;
+use crate::allow;
 use crate::config::{Config, MAX_TEXT_CHARS};
 use crate::db::{self, now};
 use crate::feeds::{self, Fetcher, Kind};
@@ -141,6 +142,8 @@ enum Route {
     AdsAllowItem(String),
     BanList,
     BanItem(String),
+    AllowList,
+    AllowItem(String),
     Events,
     Stats,
     Settings,
@@ -181,6 +184,8 @@ impl Route {
             ["admin", "adblock", "allow", d] if !d.is_empty() => Route::AdsAllowItem(d.to_string()),
             ["admin", "banned"] => Route::BanList,
             ["admin", "banned", d] if !d.is_empty() => Route::BanItem(d.to_string()),
+            ["admin", "allowed"] => Route::AllowList,
+            ["admin", "allowed", d] if !d.is_empty() => Route::AllowItem(d.to_string()),
             ["admin", "events"] => Route::Events,
             ["admin", "stats"] => Route::Stats,
             ["admin", "settings"] => Route::Settings,
@@ -191,7 +196,7 @@ impl Route {
 
     fn accepts(&self, method: &Method) -> bool {
         match self {
-            Route::Devices | Route::AdsAllow | Route::BanList => {
+            Route::Devices | Route::AdsAllow | Route::BanList | Route::AllowList => {
                 method == Method::GET || method == Method::POST
             }
             Route::Settings => method == Method::GET || method == Method::PUT,
@@ -210,7 +215,7 @@ impl Route {
             Route::Check | Route::Proceed | Route::Devices | Route::Pair => "POST",
             Route::FeedRefresh(_) | Route::TestAlert => "POST",
             Route::PairAccept | Route::PairReject => "POST",
-            Route::Device(_) | Route::AdsAllowItem(_) | Route::BanItem(_) => "DELETE",
+            Route::Device(_) | Route::AdsAllowItem(_) | Route::BanItem(_) | Route::AllowItem(_) => "DELETE",
             Route::Computer(_) => "PATCH",
             _ => "GET",
         }
@@ -225,6 +230,7 @@ impl Route {
                     | Route::Devices
                     | Route::AdsAllow
                     | Route::BanList
+                    | Route::AllowList
                     | Route::Pair
                     | Route::AdminPairing
             ))
@@ -398,6 +404,9 @@ fn handle(
                 Route::BanList if post => ban(st, body),
                 Route::BanList => list_banned(st),
                 Route::BanItem(domain) => unban(st, &domain),
+                Route::AllowList if post => add_allowed(st, body),
+                Route::AllowList => list_allowed(st),
+                Route::AllowItem(pattern) => remove_allowed(st, &pattern),
                 Route::Events => events(st, query),
                 Route::Stats => stats(st, query),
                 Route::Settings if method == Method::PUT => put_settings(st, body),
@@ -726,6 +735,13 @@ fn is_banned(db: &Connection, domain: &str) -> rusqlite::Result<Option<&'static 
     Ok(None)
 }
 
+/// The allow-list pattern that covers the domain, if any.
+fn allowed_by(db: &Connection, domain: &str) -> rusqlite::Result<Option<String>> {
+    Ok(strings(db, "SELECT pattern FROM allow_domains ORDER BY pattern")?
+        .into_iter()
+        .find(|p| allow::matches(p, domain)))
+}
+
 const INSERT_EVENT: &str =
     "INSERT INTO events (device_id, ts, url, domain, title, score, verdict, reasons, computer_id) \
      VALUES (?,?,?,?,?,?,?,?,?)";
@@ -744,9 +760,12 @@ fn check(st: &AppState, dev: &Device, body: Body) -> Reply {
     let domain = urlhost::domain_of(&url);
     let mut db = db::open(&st.cfg)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (score, reasons, verdict) = match is_banned(&tx, &domain)? {
-        Some(reason) => (100, vec![reason.to_string()], "block"),
-        None => {
+    let allowed_by = allowed_by(&tx, &domain)?;
+    let (score, reasons, verdict) = match (&allowed_by, is_banned(&tx, &domain)?) {
+        // An allow-list entry beats bans, the published list and content scoring.
+        (Some(pattern), _) => (0, vec![format!("allowed: {pattern}")], "allow"),
+        (None, Some(reason)) => (100, vec![reason.to_string()], "block"),
+        (None, None) => {
             let res = scoring::score_page(&url, &title, &text, &rating);
             let verdict = scoring::verdict_for(res.score, st.cfg.warn_score, st.cfg.block_score);
             if verdict == "block" && !domain.is_empty() && db::auto_ban(&tx, &st.cfg)? {
@@ -802,7 +821,8 @@ fn check(st: &AppState, dev: &Device, body: Body) -> Reply {
 fn banned(st: &AppState) -> Reply {
     let db = db::open(&st.cfg)?;
     let domains = strings(&db, "SELECT domain FROM banned_domains ORDER BY domain")?;
-    reply(json!({ "domains": domains }))
+    let allow = strings(&db, "SELECT pattern FROM allow_domains ORDER BY pattern")?;
+    reply(json!({ "domains": domains, "allow": allow }))
 }
 
 fn under(domain: &str, parent: &str) -> bool {
@@ -1345,10 +1365,48 @@ fn list_banned(st: &AppState) -> Reply {
 fn ban(st: &AppState, body: Body) -> Reply {
     let (domain, reason) = domain_body(body)?;
     let domain = domain.to_lowercase();
+    let domain = without_www(&domain);
     let db = db::open(&st.cfg)?;
     db.execute(
         "INSERT OR REPLACE INTO banned_domains VALUES (?,?,?)",
-        params![without_www(&domain), reason, now()],
+        params![domain, reason, now()],
+    )?;
+    // The ban is saved, but an allow-list entry still wins; say so rather than look broken.
+    match allowed_by(&db, domain)? {
+        Some(pattern) => reply(json!({ "ok": true, "allowed_by": pattern })),
+        None => ok(),
+    }
+}
+
+fn list_allowed(st: &AppState) -> Reply {
+    let db = db::open(&st.cfg)?;
+    let list = rows(
+        &db,
+        "SELECT pattern, added_at FROM allow_domains ORDER BY pattern",
+        [],
+    )?;
+    reply(Value::Array(list))
+}
+
+fn add_allowed(st: &AppState, body: Body) -> Reply {
+    let mut f = Fields::new(body)?;
+    let domain = f.string("domain", None, None);
+    f.finish()?;
+    let pattern =
+        allow::normalize(&domain).map_err(|e| detail(StatusCode::BAD_REQUEST, e))?;
+    let db = db::open(&st.cfg)?;
+    db.execute(
+        "INSERT OR REPLACE INTO allow_domains VALUES (?, ?)",
+        params![pattern, now()],
+    )?;
+    reply(json!({ "ok": true, "pattern": pattern }))
+}
+
+fn remove_allowed(st: &AppState, pattern: &str) -> Reply {
+    let db = db::open(&st.cfg)?;
+    db.execute(
+        "DELETE FROM allow_domains WHERE pattern = ?",
+        [pattern.to_lowercase()],
     )?;
     ok()
 }

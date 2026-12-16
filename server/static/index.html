@@ -110,7 +110,7 @@ let tab = "activity", filter = "", days = 1;
 try { days = Number(localStorage.getItem("shepherd_days")) || 1; } catch {}
 const RANGES = [[1, "Last 24 hours"], [7, "Last 7 days"], [30, "Last 30 days"], [90, "Last 90 days"], [0, "All time"]];
 const rangeLabel = () => (RANGES.find(([d]) => d === days) || RANGES[0])[1].toLowerCase();
-const tabs = { activity: "Activity", bans: "Banned sites", ads: "Ad & tracker blocking", devices: "Devices" };
+const tabs = { activity: "Activity", bans: "Banned sites", allowed: "Allowed sites", ads: "Ad & tracker blocking", devices: "Devices" };
 
 function signOut() {
   try { localStorage.removeItem("shepherd_key"); } catch {}
@@ -146,7 +146,9 @@ async function viewActivity() {
         h("td", { class: "nw" }, pill(e.verdict), " ", String(e.score)),
         h("td", { class: "page" }, h("div", {}, e.title || e.domain), h("div", { class: "muted" }, e.url)),
         h("td", { class: "why" }, e.reasons || ""),
-        h("td", { class: "nw" }, h("button", { onclick: async () => { await api("/admin/banned", { method: "POST", body: JSON.stringify({ domain: e.domain, reason: "from activity" }) }); render(); } }, "Ban site")),
+        h("td", { class: "nw" },
+          h("button", { onclick: async () => { await api("/admin/banned", { method: "POST", body: JSON.stringify({ domain: e.domain, reason: "from activity" }) }); render(); } }, "Ban site"),
+          e.verdict === "allow" ? "" : [" ", h("button", { onclick: async () => { await api("/admin/allowed", { method: "POST", body: JSON.stringify({ domain: e.domain }) }); render(); } }, "Allow site")]),
       )) : [h("tr", {}, h("td", { colspan: "7", class: "muted" }, "No visits recorded yet."))]))),
   ];
 }
@@ -198,13 +200,47 @@ async function viewBans() {
     autoBanSetting(settings),
     h("div", { class: "row" }, input, h("button", { class: "primary", onclick: add }, "Ban site")),
     h("div", { class: "row" }, feedNote, feed.enabled ? refreshBtn : ""),
-    h("p", { class: "muted" }, "Subdomains are blocked too. Browsers pick up changes within about 5 minutes."),
+    h("p", { class: "muted" }, "Subdomains are blocked too. Browsers pick up changes within about 5 minutes. ",
+      "To unblock a site that is on the published list or banned through a parent domain, add it on the ", h("b", {}, "Allowed sites"), " tab."),
     h("div", { class: "scroll" }, h("table", {},
       h("thead", {}, h("tr", {}, ...["Domain", "Reason", "Added", ""].map((t) => h("th", {}, t)))),
       h("tbody", {}, rows.length ? rows.map((b) => h("tr", {},
         h("td", {}, b.domain), h("td", {}, b.reason || ""), h("td", {}, fmt(b.added_at)),
         h("td", {}, h("button", { class: "danger", onclick: async () => { await api("/admin/banned/" + encodeURIComponent(b.domain), { method: "DELETE" }); render(); } }, "Unban")),
       )) : [h("tr", {}, h("td", { colspan: "4", class: "muted" }, "No banned sites."))]))),
+  ];
+}
+
+async function viewAllowed() {
+  const rows = await api("/admin/allowed");
+  const input = h("input", { placeholder: "example.com, news.example.com or *.example.com", id: "newallow" });
+  const status = h("span", { class: "muted" });
+  const add = async () => {
+    const d = input.value.trim();
+    if (!d) return;
+    try {
+      await api("/admin/allowed", { method: "POST", body: JSON.stringify({ domain: d }) });
+      render();
+    } catch (err) { status.textContent = "Not added: " + err.message; }
+  };
+  input.addEventListener("keydown", (e) => e.key === "Enter" && add());
+  return [
+    h("div", { class: "note" },
+      "Un-ban a site, in whole or in part. An allowed site is never blocked, whether it was banned by hand, automatically, ",
+      "through a parent domain or by the published adult-site list, and its pages are not content-scored."),
+    h("div", { class: "row" }, input, h("button", { class: "primary", onclick: add }, "Allow"), status),
+    h("ul", { class: "muted" },
+      h("li", {}, h("code", {}, "example.com"), " allows that site and all of its subdomains."),
+      h("li", {}, h("code", {}, "kids.example.com"), " allows just that part of a banned ", h("code", {}, "example.com"), "."),
+      h("li", {}, h("code", {}, "*.example.com"), " allows the subdomains but not ", h("code", {}, "example.com"), " itself."),
+      h("li", {}, h("code", {}, "*"), " matches any characters: ", h("code", {}, "*.edu"), ", ", h("code", {}, "example.*"), ".")),
+    h("p", { class: "muted" }, "Browsers pick up changes within about 5 minutes. An allow entry always wins over a ban."),
+    h("div", { class: "scroll" }, h("table", {},
+      h("thead", {}, h("tr", {}, ...["Pattern", "Added", ""].map((t) => h("th", {}, t)))),
+      h("tbody", {}, rows.length ? rows.map((a) => h("tr", {},
+        h("td", {}, a.pattern), h("td", {}, fmt(a.added_at)),
+        h("td", {}, h("button", { class: "danger", onclick: async () => { await api("/admin/allowed/" + encodeURIComponent(a.pattern), { method: "DELETE" }); render(); } }, "Remove")),
+      )) : [h("tr", {}, h("td", { colspan: "3", class: "muted" }, "Nothing allowed."))]))),
   ];
 }
 
@@ -512,7 +548,7 @@ async function render() {
     h("button", { class: k === tab ? "on" : "", onclick: () => { tab = k; render(); } }, l)), range);
   try {
     const stats = await renderCards();
-    const nodes = await { activity: viewActivity, bans: viewBans, ads: viewAds, devices: () => viewDevices(stats) }[tab]();
+    const nodes = await { activity: viewActivity, bans: viewBans, allowed: viewAllowed, ads: viewAds, devices: () => viewDevices(stats) }[tab]();
     $("view").replaceChildren(...nodes);
   } catch (e) { if (e.message !== "unauthorized") $("view").replaceChildren(h("p", {}, "Error: " + e.message)); }
 }
