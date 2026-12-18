@@ -37,7 +37,7 @@ function load(files, { managed = {}, sync = {}, local = {}, syncBroken = false, 
     action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
     alarms: { create() {}, onAlarm: noop },
     runtime: { onInstalled: noop, onStartup: noop, onMessage: noop, openOptionsPage() {} },
-    webNavigation: { onBeforeNavigate: noop },
+    webNavigation: { onBeforeNavigate: noop, onCommitted: noop },
     declarativeNetRequest: {},
   };
   const elements = {};
@@ -164,4 +164,56 @@ test("options page with synced settings shows them and leaves consent unticked",
   await new Promise((r) => setTimeout(r, 10));
   assert.strictEqual(t.elements.server.value, "https://srv");
   assert.strictEqual(t.elements.consent.checked, false);
+});
+
+async function syncedRules(lists, { regexOk = () => true } = {}) {
+  const t = load(["settings.js", "background.js"], {
+    local: { consent: true, server: "http://s", key: "k" },
+    fetchImpl: () => ({ ok: true, json: async () => ({ domains: [], paths: [], allow: [], ...lists }) }),
+  });
+  let rules = [];
+  t.chrome.declarativeNetRequest = {
+    getDynamicRules: async () => [],
+    updateDynamicRules: async ({ addRules }) => { rules = addRules; },
+    isRegexSupported: async ({ regex }) => ({ isSupported: regexOk(regex) }),
+  };
+  await run(t, "syncBanned()");
+  return { t, rules };
+}
+
+// What the browser's rules would do with an address (regex rules only).
+const blocked = (rules, url) => rules.some((r) => r.condition.regexFilter &&
+  new RegExp(r.condition.regexFilter, r.condition.isUrlFilterCaseSensitive ? "" : "i").test(url));
+
+test("route rules cover ports, trailing dots, repeated slashes and any case", async () => {
+  const { rules } = await syncedRules({ paths: ["example.com/videos"] });
+  for (const url of ["https://example.com/videos", "http://m.example.com:81/videos/1", "https://example.com./videos",
+    "https://example.com//videos", "https://example.com/Videos?x", "https://u:p@example.com/videos"]) {
+    assert.ok(blocked(rules, url), url);
+  }
+  for (const url of ["https://example.com/videos-old", "https://notexample.com/videos", "https://example.com/a/videos",
+    "https://evil.com/example.com/videos"]) {
+    assert.ok(!blocked(rules, url), url);
+  }
+});
+
+test("a route too long for a regex rule still gets a filter rule", async () => {
+  const { rules } = await syncedRules({ paths: ["example.com/videos"] }, { regexOk: () => false });
+  assert.deepStrictEqual({ ...rules[0].condition, resourceTypes: undefined },
+    { urlFilter: "||example.com/videos^", isUrlFilterCaseSensitive: false, resourceTypes: undefined });
+});
+
+test("non-ASCII entries are left out rather than breaking the whole update", async () => {
+  const { rules } = await syncedRules({ domains: ["bücher.de", "a.com"], paths: ["bücher.de/x"], allow: ["é.com"] });
+  assert.strictEqual(rules.length, 1);
+  assert.strictEqual(rules[0].id, 1);
+});
+
+test("navigation to a disguised spelling of a banned route is caught, unless allowed", async () => {
+  const { t } = await syncedRules({ domains: ["site.test"], paths: ["example.com/videos"], allow: ["kids.example.com"] });
+  const hit = async (url) => (await run(t, `bannedEntry(${JSON.stringify(url)})`)) || null;
+  assert.strictEqual(await hit("https://example.com/%76ideos"), "example.com/videos");
+  assert.strictEqual(await hit("https://www.example.com.//%56IDEOS/1"), "example.com/videos");
+  assert.strictEqual(await hit("https://example.com/news"), null);
+  assert.strictEqual(await hit("https://kids.example.com/%76ideos"), null);
 });

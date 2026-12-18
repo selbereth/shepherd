@@ -237,6 +237,74 @@ async fn test_banned_domain_includes_subdomains() {
 }
 
 #[tokio::test]
+async fn test_banned_route_blocks_only_that_part() {
+    let app = app();
+    let dev = app.add_device("kid").await;
+    let (status, body) = app
+        .request(
+            Method::POST,
+            "/admin/banned",
+            Some(ADMIN),
+            Some(json!({ "domain": "https://www.Example.com/Videos/" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("\"example.com/Videos\""), "{body}");
+    assert_eq!(
+        app.check(&dev, "https://example.com/Videos/1", "").await["verdict"],
+        "block"
+    );
+    assert_eq!(
+        app.check(&dev, "https://example.com/news", "").await["verdict"],
+        "allow"
+    );
+    let (_, list) = app
+        .request(Method::GET, "/api/banned", Some(("X-Device-Key", &dev.key)), None)
+        .await;
+    let list: Value = serde_json::from_str(&list).unwrap();
+    assert_eq!(list["paths"], json!(["example.com/Videos"]));
+    assert!(!list["domains"].to_string().contains("example.com/"));
+
+    let (status, _) = app
+        .request(Method::DELETE, "/admin/banned/example.com%2FVideos", Some(ADMIN), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        app.check(&dev, "https://example.com/Videos/2", "").await["verdict"],
+        "allow"
+    );
+}
+
+#[tokio::test]
+async fn test_bans_ignore_trailing_dot_and_case() {
+    let app = app();
+    let dev = app.add_device("kid").await;
+    for entry in ["example.com/videos", "example.com/Videos", "blocked.test"] {
+        let (status, _) = app
+            .request(Method::POST, "/admin/banned", Some(ADMIN), Some(json!({ "domain": entry })))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    for url in [
+        "https://example.com/Videos",
+        "https://example.com./videos",
+        "https://www.example.com./VIDEOS/1",
+        "https://blocked.test./",
+    ] {
+        assert_eq!(app.check(&dev, url, "").await["verdict"], "block", "{url}");
+    }
+    // One ban per address, whatever its case, and either spelling lifts it.
+    let (status, _) = app
+        .request(Method::DELETE, "/admin/banned/example.com%2FVIDEOS", Some(ADMIN), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        app.check(&dev, "https://example.com/videos/2", "").await["verdict"],
+        "allow"
+    );
+}
+
+#[tokio::test]
 async fn test_allow_list_unbans_in_whole_or_in_part() {
     let app = app();
     let dev = app.add_device("t").await;

@@ -3,6 +3,7 @@
 pub mod alerts;
 pub mod allow;
 pub mod api;
+pub mod ban;
 pub mod blocklist;
 pub mod config;
 pub mod db;

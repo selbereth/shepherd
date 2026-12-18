@@ -50,7 +50,22 @@ async function saveSettings(server, key, consent) {
   return true;
 }
 
-$("save").onclick = () => saveSettings($("server").value.trim(), $("key").value.trim(), $("consent").checked);
+// The message can be the same as last time, so the button itself also shows each press.
+$("save").onclick = async () => {
+  const button = $("save");
+  button.disabled = true;
+  button.textContent = "Saving...";
+  $("ok").textContent = "";
+  let saved = false;
+  try {
+    saved = await saveSettings($("server").value.trim(), $("key").value.trim(), $("consent").checked);
+  } catch (e) {
+    $("ok").textContent = "Not saved: " + e.message;
+  }
+  button.disabled = false;
+  button.textContent = saved ? "Saved" : "Not saved";
+  setTimeout(() => { button.textContent = "Save"; }, 2000);
+};
 
 // Pairing: ask the server to let this device join, show a code for the admin to compare, then
 // collect the key once the admin accepts. No key is ever typed or copied.

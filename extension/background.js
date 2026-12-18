@@ -47,20 +47,85 @@ function allowCondition(p) {
   return { regexFilter: `^https?://([^/:?#]*\\.)?${host}(:[0-9]+)?([/?#]|$)`, resourceTypes: ["main_frame"] };
 }
 
+// Chrome refuses a whole rule update if one filter in it is not ASCII.
+const isAscii = (s) => /^[\x21-\x7e]+$/.test(s);
+const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+// Chrome's limit for regex rules is 1000; the rest is left for wildcard allow entries.
+const MAX_ROUTE_REGEXES = 900;
+
+// Banned route ("example.com/videos") -> DNR condition: that path and everything under it, in any case,
+// also with a port, a trailing dot on the host or repeated slashes. Chrome limits how big a regex may
+// be, so a long route gets the plain filter; the navigation check below still sees the other spellings.
+async function routeCondition(route, useRegex) {
+  const host = route.slice(0, route.indexOf("/"));
+  const [, path, query] = route.slice(host.length + 1).match(/^([^?]*)(.*)$/);
+  const regexFilter = `^https?://(?:[^/?#]*@)?(?:[^/?#:@]*\\.)?${escapeRegex(host)}\\.?(?::[0-9]+)?/+` +
+    `${path.split("/").map(escapeRegex).join("/+")}${escapeRegex(query)}(?:[^A-Za-z0-9_.%-]|$)`;
+  const shared = { isUrlFilterCaseSensitive: false, resourceTypes: ["main_frame"] };
+  const fits = useRegex &&
+    (await chrome.declarativeNetRequest.isRegexSupported({ regex: regexFilter, isCaseSensitive: false })).isSupported;
+  return fits ? { regexFilter, ...shared } : { urlFilter: `||${route}^`, ...shared };
+}
+
+// The same spelling the server compares (ban.rs): no needless percent-encoding or repeated slashes.
+function canonicalAddress(url) {
+  const u = new URL(url);
+  const plain = (s) => s.replace(/%([0-9a-f]{2})/gi, (all, hex) => {
+    const c = String.fromCharCode(parseInt(hex, 16));
+    return /[A-Za-z0-9._~-]/.test(c) ? c : all.toUpperCase();
+  });
+  const hostname = u.hostname.replace(/\.+$/, "");
+  return { u, hostname, path: (plain(u.pathname).replace(/\/{2,}/g, "/") + plain(u.search)).slice(1).toLowerCase() };
+}
+
+const onSite = (hostname, site) => hostname === site || hostname.endsWith("." + site);
+
+// The banned route that covers this address, if any. The browser's rules compare the address as it is
+// written, so this catches spellings they miss, such as "/%76ideos".
+async function bannedEntry(url) {
+  const { routeBans } = await chrome.storage.local.get("routeBans");
+  if (!routeBans) return;
+  const { u, hostname, path } = canonicalAddress(url);
+  const allowed = routeBans.allow.some((p) => p.includes("*")
+    ? new RegExp(allowCondition(p).regexFilter, "i").test(`${u.protocol}//${hostname}/${path}`)
+    : onSite(hostname, p));
+  if (allowed) return;
+  return routeBans.paths.find((entry) => {
+    const host = entry.slice(0, entry.indexOf("/"));
+    const wanted = entry.slice(host.length + 1).toLowerCase();
+    return onSite(hostname, host) && path.startsWith(wanted) && !/^[a-z0-9_.%-]/.test(path.slice(wanted.length));
+  });
+}
+
+async function blockIfBanned(d) {
+  if (d.frameId !== 0 || !/^https?:/.test(d.url)) return;
+  const entry = await bannedEntry(d.url);
+  if (entry) chrome.tabs.update(d.tabId, { url: chrome.runtime.getURL(`blocked.html?domain=${encodeURIComponent(entry)}`) });
+}
+
 async function syncBanned() {
   try {
-    const { domains, allow = [] } = await api("/api/banned");
+    const lists = await api("/api/banned");
+    const [domains, paths, allow] = [lists.domains, lists.paths ?? [], lists.allow ?? []].map((l) => l.filter(isAscii));
     const bans = domains.map((d, i) => ({
       id: i + 1,
       priority: 3,
       action: { type: "redirect", redirect: { extensionPath: `/blocked.html?domain=${encodeURIComponent(d)}` } },
       condition: { requestDomains: [d], resourceTypes: ["main_frame"] },
     }));
+    // Banned routes ("example.com/videos"): that path and everything under it.
+    const routes = await Promise.all(paths.map(async (p, i) => ({
+      id: domains.length + i + 1,
+      priority: 3,
+      action: { type: "redirect", redirect: { extensionPath: `/blocked.html?domain=${encodeURIComponent(p)}` } },
+      condition: await routeCondition(p, i < MAX_ROUTE_REGEXES),
+    })));
     // The parent's allow-list beats every ban (priority 4), so un-banning a site or part of one works.
     const allows = allow.map((p, i) => ({
-      id: domains.length + i + 1, priority: 4, action: { type: "allow" }, condition: allowCondition(p),
+      id: domains.length + paths.length + i + 1, priority: 4, action: { type: "allow" }, condition: allowCondition(p),
     }));
-    await replaceRules((id) => id < ADS_BASE_ID, [...bans, ...allows]);
+    await replaceRules((id) => id < ADS_BASE_ID, [...bans, ...routes, ...allows]);
+    await chrome.storage.local.set({ routeBans: { paths, allow } });
   } catch (e) {
     console.warn("shepherd sync failed", e);
   }
@@ -94,6 +159,10 @@ async function syncAdblock() {
 }
 
 const syncAll = () => Promise.all([syncBanned(), syncAdblock()]);
+
+// onBeforeNavigate stops an address before it shows; onCommitted also sees where a redirect ended up.
+chrome.webNavigation.onBeforeNavigate.addListener(blockIfBanned);
+chrome.webNavigation.onCommitted.addListener(blockIfBanned);
 
 // Remember the last real page each tab tried to open, so the warning page can offer to continue to it.
 chrome.webNavigation.onBeforeNavigate.addListener(async (d) => {

@@ -10,8 +10,14 @@ if (params.get("kind") === "ads") {
     $("d").textContent = r?.domain || "";
     if (!r?.url) $("proceed").disabled = true;
   });
-  $("back").onclick = () => (history.length > 1 ? history.back() : window.close());
+  $("back").onclick = () => {
+    $("err").textContent = "Going back...";
+    // window.close() does nothing in a tab the user opened, so close it through the tabs API.
+    if (history.length > 1) history.back();
+    else chrome.tabs.getCurrent().then((tab) => chrome.tabs.remove(tab.id));
+  };
   $("proceed").onclick = async () => {
+    $("err").textContent = "Opening...";
     const r = await chrome.runtime.sendMessage({ type: "proceed" });
     if (r?.url) location.replace(r.url);
     else $("err").textContent = r?.error || "Couldn't continue.";

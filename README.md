@@ -141,7 +141,14 @@ Load `extension/` unpacked, open its options page, enter the server URL and the 
 data notice. Any `http://` or `https://` address is accepted. A plain `http://` address (other than `localhost`) still saves, but with a warning that the data is unencrypted, so `https://` is recommended.
 
 ## Admin
-- `POST /admin/banned {"domain": "..."}` / `DELETE /admin/banned/{domain}`
+- `POST /admin/banned {"domain": "..."}` / `DELETE /admin/banned/{entry}`. An entry is a whole site (`example.com`), a
+  subdomain (`news.example.com`) or a route (`example.com/videos`, which covers everything under it). The dashboard's **Ban**
+  button asks which, with a slider and a box to type your own. Routes are blocked by extension 0.3.4 and later before the
+  page loads; older versions block them once the page has been scored.
+  Routes ignore upper and lower case (ASCII letters), a trailing dot on the host, repeated slashes and needless percent-encoding.
+  Limits: a route with a query (`example.com/watch?v=abc`) matches only when the parameters come in that order, with nothing
+  before them. A single-page app that changes its address without loading a new page is blocked only by the server check,
+  once the content is reported. Addresses that differ only after `#` cannot be banned.
 - Un-ban with the allow list (dashboard tab "Allowed sites"): `GET/POST /admin/allowed {"domain": "..."}` / `DELETE /admin/allowed/{pattern}`.
   `example.com` allows the site and its subdomains, `kids.example.com` carves one part out of a ban,
   `*.example.com` allows subdomains only, `*` matches any characters (`*.edu`, `example.*`). An allow entry

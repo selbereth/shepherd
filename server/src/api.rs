@@ -23,6 +23,7 @@ use tower_http::compression::CompressionLayer;
 
 use crate::alerts::Alerter;
 use crate::allow;
+use crate::ban;
 use crate::config::{Config, MAX_TEXT_CHARS};
 use crate::db::{self, now};
 use crate::feeds::{self, Fetcher, Kind};
@@ -183,7 +184,10 @@ impl Route {
             ["admin", "adblock", "allow"] => Route::AdsAllow,
             ["admin", "adblock", "allow", d] if !d.is_empty() => Route::AdsAllowItem(d.to_string()),
             ["admin", "banned"] => Route::BanList,
-            ["admin", "banned", d] if !d.is_empty() => Route::BanItem(d.to_string()),
+            // A route ban holds slashes, which arrive as %2F and are decoded before this.
+            ["admin", "banned", d @ ..] if d.first().is_some_and(|s| !s.is_empty()) => {
+                Route::BanItem(d.join("/"))
+            }
             ["admin", "allowed"] => Route::AllowList,
             ["admin", "allowed", d] if !d.is_empty() => Route::AllowItem(d.to_string()),
             ["admin", "events"] => Route::Events,
@@ -712,8 +716,12 @@ fn strings(db: &Connection, sql: &str) -> rusqlite::Result<Vec<String>> {
     mapped.collect()
 }
 
-/// Why the domain, or a parent of it, is banned (`None` if it is not).
-fn is_banned(db: &Connection, domain: &str) -> rusqlite::Result<Option<&'static str>> {
+/// Why the address is banned: its domain, a parent of it, or its route (`None` if it is not).
+fn is_banned(db: &Connection, domain: &str, url: &str) -> rusqlite::Result<Option<&'static str>> {
+    let routes = strings(db, "SELECT domain FROM banned_domains WHERE instr(domain, '/') > 0")?;
+    if routes.iter().any(|r| ban::route_matches(r, domain, url)) {
+        return Ok(Some("banned page"));
+    }
     let mut candidates: Vec<&str> = std::iter::once(0)
         .chain(domain.match_indices('.').map(|(i, _)| i + 1))
         .map(|start| &domain[start..])
@@ -757,11 +765,12 @@ fn check(st: &AppState, dev: &Device, body: Body) -> Reply {
     let rating = f.string("rating", Some(""), Some(MAX_RATING_CHARS));
     f.finish()?;
 
-    let domain = urlhost::domain_of(&url);
+    // "example.com." is the same site as "example.com".
+    let domain = urlhost::domain_of(&url).trim_end_matches('.').to_string();
     let mut db = db::open(&st.cfg)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let allowed_by = allowed_by(&tx, &domain)?;
-    let (score, reasons, verdict) = match (&allowed_by, is_banned(&tx, &domain)?) {
+    let (score, reasons, verdict) = match (&allowed_by, is_banned(&tx, &domain, &url)?) {
         // An allow-list entry beats bans, the published list and content scoring.
         (Some(pattern), _) => (0, vec![format!("allowed: {pattern}")], "allow"),
         (None, Some(reason)) => (100, vec![reason.to_string()], "block"),
@@ -820,9 +829,13 @@ fn check(st: &AppState, dev: &Device, body: Body) -> Reply {
 
 fn banned(st: &AppState) -> Reply {
     let db = db::open(&st.cfg)?;
-    let domains = strings(&db, "SELECT domain FROM banned_domains ORDER BY domain")?;
+    // Routes go in their own field: older extensions treat every entry of `domains` as a domain.
+    let (paths, domains): (Vec<String>, Vec<String>) =
+        strings(&db, "SELECT domain FROM banned_domains ORDER BY domain")?
+            .into_iter()
+            .partition(|e| ban::is_route(e));
     let allow = strings(&db, "SELECT pattern FROM allow_domains ORDER BY pattern")?;
-    reply(json!({ "domains": domains, "allow": allow }))
+    reply(json!({ "domains": domains, "paths": paths, "allow": allow }))
 }
 
 fn under(domain: &str, parent: &str) -> bool {
@@ -1364,17 +1377,20 @@ fn list_banned(st: &AppState) -> Reply {
 
 fn ban(st: &AppState, body: Body) -> Reply {
     let (domain, reason) = domain_body(body)?;
-    let domain = domain.to_lowercase();
-    let domain = without_www(&domain);
+    let entry = ban::normalize(&domain).map_err(|e| detail(StatusCode::BAD_REQUEST, e))?;
     let db = db::open(&st.cfg)?;
+    // One ban per address, whatever its case.
+    db.execute("DELETE FROM banned_domains WHERE lower(domain) = lower(?)", [&entry])?;
     db.execute(
         "INSERT OR REPLACE INTO banned_domains VALUES (?,?,?)",
-        params![domain, reason, now()],
+        params![entry, reason, now()],
     )?;
     // The ban is saved, but an allow-list entry still wins; say so rather than look broken.
-    match allowed_by(&db, domain)? {
-        Some(pattern) => reply(json!({ "ok": true, "allowed_by": pattern })),
-        None => ok(),
+    match allowed_by(&db, ban::host(&entry))? {
+        Some(pattern) => {
+            reply(json!({ "ok": true, "entry": entry, "allowed_by": pattern }))
+        }
+        None => reply(json!({ "ok": true, "entry": entry })),
     }
 }
 
@@ -1414,8 +1430,8 @@ fn remove_allowed(st: &AppState, pattern: &str) -> Reply {
 fn unban(st: &AppState, domain: &str) -> Reply {
     let db = db::open(&st.cfg)?;
     db.execute(
-        "DELETE FROM banned_domains WHERE domain = ?",
-        [domain.to_lowercase()],
+        "DELETE FROM banned_domains WHERE lower(domain) = lower(?)",
+        [domain],
     )?;
     ok()
 }
